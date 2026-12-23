@@ -138,7 +138,7 @@ A personal-workspace handoff lands in bb's own Personal project, since bb only c
 
 A machine hop is the one case where a transcript alone would mislead: the files it discusses are on a disk the next agent can't see. So the handoff also:
 
-- captures the source working tree's git state (branch, HEAD, dirty files),
+- captures the source working tree's git state (branch, HEAD, dirty files), and tells you and the next agent when it can't be read,
 - writes everything uncommitted as a patch **on the target machine**, with `git apply --3way` instructions in the document, while the originals never move,
 - rewrites the document so the source path and raw session file are named as living on the *other* machine, not offered as readable,
 - warns when the thread's branch doesn't exist over there and falls back to the default branch instead of failing.
@@ -231,6 +231,8 @@ archive.ts               the unabridged JSONL event archive
 remote-*.ts(x)           transfer to an independent BB server
 machines.ts              the machine axis: target host + workspace planning,
                          working-tree capture, patch delivery
+bb-read.ts               reads from bb: time limits, repeats after a dropped
+                         connection
 adopt/                   adopting: external session stores → bb thread
   agents/                one adapter per agent (list / find / parse)
   transcript.ts          shared block model + budgeted markdown rendering
@@ -249,7 +251,7 @@ Adding an agent means implementing `AgentAdapter` from `adopt/transcript.ts` in 
 ```sh
 npm install
 npm test            # capture/render, transfer planning, adopt engine + adapters,
-                    # remote store readers and transfer, CLI guards
+                    # remote store readers and transfer, rpc handlers, panel, CLI
 npm run typecheck
 node scripts/check-release.mjs   # name, description and version agree
 bb plugin install . # register this checkout with your bb
@@ -265,6 +267,8 @@ The plugin builds against the [`@get-bb/plugin-sdk`](https://www.npmjs.com/packa
 ## Limitations
 
 - **Continuation is transcript-based**, not a native resume: the new thread is a fresh provider session seeded with the prior conversation. Work done in the old session *after* the handoff isn't carried over.
+- **A very long session shows no size.** The panel measures a session for up to 15 seconds and a preview renders for up to a minute; after that they say so. The handoff itself, and an export, read all of it, which can take minutes.
+- **A busy bb can drop a connection.** Reads are repeated, up to three tries. Uploading, sending and starting a thread are not, so one handoff never starts two threads. If the connection is lost at that point, the error says whether the new thread may already exist.
 - **Cross-machine carries a patch, not a workspace** (capped at 2 MB). When the changes don't fit, the patch keeps the files that fit whole and the document names the rest. Untracked build output, ignored files and anything outside the repo stay behind.
 - **Remote reads need the machine connected.** Discovery there runs one short-lived terminal (POSIX `sh`, `stat`, `find`, plus `sqlite3` for OpenCode). Without it, adoption by explicit session id still works for Claude, Codex and Pi through the file API alone.
 - **Remote listings are directory-scoped** (`--cwd` is required, since the invoking directory is a path on *this* machine) and show no titles, since reading one would cost a round trip per session.

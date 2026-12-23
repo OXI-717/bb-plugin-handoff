@@ -4,6 +4,7 @@
 // transcript because the git remote does not carry it.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { MACHINE_READ_TIMEOUT_MS, readFromBb, withinBudget } from "./bb-read";
 
 export type WorkspaceMode = "reuse" | "checkout" | "worktree" | "personal";
 
@@ -17,11 +18,12 @@ export interface Machine {
 /** A transfer the user can fix by choosing differently; message is user-facing. */
 export class TransferError extends Error {}
 
-export async function listMachines(bb: BbPluginApi): Promise<Machine[]> {
-  const hosts = await bb.sdk.hosts.list();
+export async function listMachines(bb: BbPluginApi, signal?: AbortSignal): Promise<Machine[]> {
+  const hosts = await readFromBb("the list of machines", (stop) => bb.sdk.hosts.list({ signal: stop }), { signal });
   let primaryHostId: string | null = null;
   try {
-    primaryHostId = (await bb.sdk.system.config()).primaryHostId ?? null;
+    const config = await readFromBb("bb's configuration", (stop) => bb.sdk.system.config({ signal: stop }), { signal });
+    primaryHostId = config.primaryHostId ?? null;
   } catch {
     // No primary reported — every machine is then treated as non-primary.
   }
@@ -83,33 +85,27 @@ export interface TransferInputs {
   machine?: string | null;
 }
 
-/**
- * Resolve `work` but give up after `ms`.
- *
- * Anything routed at an explicit `hostId` can reach another machine, and a
- * machine that is asleep or off the network does not fail fast — it just
- * never answers. Inside an rpc handler that stalls bb's shared event loop for
- * as long as the call takes, so every remote lookup here is bounded and
- * degrades to "unknown" instead.
- */
-async function withTimeout<T>(work: Promise<T>, ms: number, fallback: T): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      work,
-      new Promise<T>((resolve) => {
-        timer = setTimeout(() => resolve(fallback), ms);
-      }),
-    ]);
-  } catch {
-    return fallback;
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
-
 /** Remote lookups in a handler get this long before they are written off. */
 export const REMOTE_LOOKUP_TIMEOUT_MS = 3_000;
+
+/**
+ * Ask a machine, but not for long. Null means "unknown", never "no".
+ *
+ * Anything routed at an explicit `hostId` can reach another machine, and a
+ * machine that is asleep or off the network does not fail fast — it just never
+ * answers.
+ */
+async function askMachine<T>(
+  what: string,
+  signal: AbortSignal | undefined,
+  read: (signal: AbortSignal) => Promise<T>,
+): Promise<T | null> {
+  try {
+    return await withinBudget(REMOTE_LOOKUP_TIMEOUT_MS, signal, (stop) => readFromBb(what, read, { signal: stop }));
+  } catch {
+    return null;
+  }
+}
 
 /** The sources a checkout lookup needs, without refetching the project list. */
 export interface ProjectSourceLike {
@@ -142,39 +138,35 @@ export async function sourcePathOnHost(
 export async function projectSources(
   bb: BbPluginApi,
   projectId: string,
+  signal?: AbortSignal,
 ): Promise<readonly ProjectSourceLike[]> {
-  const projects = await bb.sdk.projects.list({ includePersonal: true }).catch(() => []);
+  // A failure surfaces. Read as "no sources", it would tell the user to add a
+  // checkout that the project already has.
+  const projects = await readFromBb("the project list", (stop) =>
+    bb.sdk.projects.list({ includePersonal: true, signal: stop }), { signal });
   return projects.find((candidate) => candidate.id === projectId)?.sources ?? [];
 }
 
-/** Provider discovery, bounded — an unreachable host yields no providers. */
+/** Provider discovery, bounded. Null when the machine did not answer: that is not "no agents". */
 export async function listProvidersBounded(
   bb: BbPluginApi,
   args: { hostId: string } | { environmentId: string } | undefined,
-): Promise<Awaited<ReturnType<BbPluginApi["sdk"]["providers"]["list"]>>> {
-  return withTimeout(
-    bb.sdk.providers.list(args).catch(() => []),
-    REMOTE_LOOKUP_TIMEOUT_MS,
-    [],
-  );
+  signal?: AbortSignal,
+): Promise<Awaited<ReturnType<BbPluginApi["sdk"]["providers"]["list"]>> | null> {
+  return askMachine("the installed agents", signal, (stop) => bb.sdk.providers.list({ ...args, signal: stop }));
 }
 
+/** Null when it could not be checked. */
 async function hostHasBranch(
   bb: BbPluginApi,
   projectId: string,
   hostId: string,
   branch: string,
-): Promise<boolean> {
+): Promise<boolean | null> {
   // Listing branches runs git on `hostId`, which may be another machine.
-  const result = await withTimeout(
-    bb.sdk.projects
-      .branches({ projectId, hostId, query: branch, limit: "100" })
-      .then((response) => response.branches.includes(branch))
-      .catch(() => false),
-    REMOTE_LOOKUP_TIMEOUT_MS,
-    false,
-  );
-  return result;
+  const found = await askMachine("the project's branches", undefined, (stop) =>
+    bb.sdk.projects.branches({ projectId, hostId, query: branch, limit: "100", signal: stop }));
+  return found && found.branches.includes(branch);
 }
 
 /**
@@ -259,11 +251,14 @@ export async function planTransfer(bb: BbPluginApi, inputs: TransferInputs): Pro
       );
     }
     if (inputs.sourceBranch) {
-      if (await hostHasBranch(bb, inputs.projectId, hostId, inputs.sourceBranch)) {
+      const there = await hostHasBranch(bb, inputs.projectId, hostId, inputs.sourceBranch);
+      if (there) {
         plan.baseBranch = inputs.sourceBranch;
       } else {
         notes.push(
-          `Branch \`${inputs.sourceBranch}\` does not exist on ${targetLabel}, so the new worktree is based on the default branch. Push that branch to continue from the same commits.`,
+          there === null
+            ? `Could not check whether branch \`${inputs.sourceBranch}\` exists on ${targetLabel}, so the new worktree is based on the default branch. Switch it to that branch to continue from the same commits.`
+            : `Branch \`${inputs.sourceBranch}\` does not exist on ${targetLabel}, so the new worktree is based on the default branch. Push that branch to continue from the same commits.`,
         );
       }
     }
@@ -376,23 +371,24 @@ function patchCovers(patch: string, path: string): boolean {
  * The source workspace's git state, including a patch of everything
  * uncommitted. Cross-machine handoffs need this because the target machine
  * only ever sees what has been pushed.
+ *
+ * Null when the workspace is not a git repository. Throws when its state could
+ * not be read: the user has to hear that, or work left behind goes unnoticed.
  */
 export async function captureWorkingState(
   bb: BbPluginApi,
   environmentId: string,
 ): Promise<WorkingState | null> {
-  let status: z.infer<typeof gitWorkspaceStatusSchema>;
-  try {
-    status = await bb.sdk.plugins.callRpc({
+  const status = await readFromBb("the source workspace's git state", (signal) =>
+    bb.sdk.plugins.callRpc({
       pluginId: GIT_PLUGIN_ID,
       method: "workspaceStatus",
       input: { environmentId },
       outputSchema: gitWorkspaceStatusSchema,
-    });
-  } catch {
-    return null;
-  }
-  if (status.outcome !== "available") return null;
+      signal,
+    }), { timeoutMs: MACHINE_READ_TIMEOUT_MS });
+  if (status.outcome === "not_applicable") return null;
+  if (status.outcome === "unavailable") throw new Error(status.failure.message);
   const { workingTree, checkout } = status.workspace;
   const branch = checkout.kind === "branch" || checkout.kind === "unborn" ? checkout.branchName : null;
   const headSha = "headSha" in checkout ? checkout.headSha : null;
@@ -415,12 +411,14 @@ export async function captureWorkingState(
   if (!state.dirty) return state;
 
   try {
-    const result = await bb.sdk.plugins.callRpc({
-      pluginId: GIT_PLUGIN_ID,
-      method: "diff",
-      input: { environmentId, target: { type: "uncommitted" }, maxDiffBytes: MAX_PATCH_BYTES },
-      outputSchema: gitDiffSchema,
-    });
+    const result = await readFromBb("the uncommitted changes", (signal) =>
+      bb.sdk.plugins.callRpc({
+        pluginId: GIT_PLUGIN_ID,
+        method: "diff",
+        input: { environmentId, target: { type: "uncommitted" }, maxDiffBytes: MAX_PATCH_BYTES },
+        outputSchema: gitDiffSchema,
+        signal,
+      }), { timeoutMs: MACHINE_READ_TIMEOUT_MS });
     if (result.outcome !== "available") {
       state.note = "message" in result ? result.message : result.failure.message;
       return state;

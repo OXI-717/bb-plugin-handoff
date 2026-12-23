@@ -60,9 +60,8 @@ interface Machine {
 interface PrepStats {
   title: string;
   providerId: string;
-  turns: number;
-  entries: number;
-  docBytes: number;
+  /** Null when the session is too long to measure while the panel waits. */
+  size: { turns: number; entries: number; docBytes: number } | null;
   nativeSessionPath: string | null;
   workspacePath: string | null;
   branchName: string | null;
@@ -319,6 +318,9 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
   const [statsError, setStatsError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const [providers, setProviders] = useState<TargetProvider[] | null>(null);
+  /** Why the agents could not be listed. Not the same as there being none. */
+  const [targetsError, setTargetsError] = useState<string | null>(null);
+  const [targetsRetry, setTargetsRetry] = useState(0);
   const [providerId, setProviderId] = useState<string>("");
   const [models, setModels] = useState<ModelOption[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
@@ -337,7 +339,7 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
   const [history, setHistory] = useState<HandoffRow[]>([]);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [preview, setPreview] = useState<{ doc: string; docBytes: number; truncated: boolean } | null>(null);
-  const [previewError, setPreviewError] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   useRealtime("handoff:verify", (payload) => {
     const data = payload as { targetThreadId?: string; verification?: string };
@@ -389,22 +391,30 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
   useEffect(() => {
     let cancelled = false;
     setProviders(null);
+    setTargetsError(null);
     rpc
       .call("listTargets", { threadId, ...(machineId ? { machineId } : {}) })
-      .then((result) => {
+      .then(({ providers: found, machines: known, sourceMachineId: source }) => {
         if (cancelled) return;
-        setProviders(result.providers);
-        setMachines(result.machines);
-        setSourceMachineId(result.sourceMachineId);
+        setMachines(known);
+        setSourceMachineId(source);
+        if (found === null) {
+          const asked = known.find((machine) => machine.id === (machineId || source));
+          setTargetsError(`${asked?.name ?? "The machine"} did not answer in time.`);
+          return;
+        }
+        setProviders(found);
         setProviderId((current) =>
-          current && !result.providers.some((p) => p.id === current && p.available) ? "" : current,
+          current && !found.some((p) => p.id === current && p.available) ? "" : current,
         );
       })
-      .catch(() => !cancelled && setProviders([]));
+      .catch((error: unknown) => {
+        if (!cancelled) setTargetsError(error instanceof Error ? error.message : String(error));
+      });
     return () => {
       cancelled = true;
     };
-  }, [rpc, threadId, retryNonce, machineId]);
+  }, [rpc, threadId, targetsRetry, machineId]);
 
   useEffect(() => {
     if (!providerId) return;
@@ -510,20 +520,34 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
     if (fallback) setWorkspace(fallback.value);
   }, [workspace, workspaceBlocker]);
 
-  // A scope change (cleared banner) invalidates any cached preview.
+  /** The preview being rendered; a long session takes a while. */
+  const previewRequest = useRef<symbol | null>(null);
+
+  // A scope change (cleared banner) invalidates any preview, cached or on its way.
   useEffect(() => {
+    previewRequest.current = null;
     setPreview(null);
-    setPreviewError(false);
+    setPreviewError(null);
   }, [upToSeq]);
 
   const openPreview = useCallback(() => {
     setPreviewOpen(true);
-    if (preview || previewError) return;
+    if (preview || previewRequest.current) return;
+    const request = Symbol("preview");
+    previewRequest.current = request;
+    const settle = (apply: () => void) => {
+      if (previewRequest.current !== request) return;
+      previewRequest.current = null;
+      apply();
+    };
+    setPreviewError(null);
     rpc
       .call("previewHandoff", omitUndefined({ threadId, upToSeq }))
-      .then(setPreview)
-      .catch(() => setPreviewError(true));
-  }, [rpc, threadId, upToSeq, preview, previewError]);
+      .then((result) => settle(() => setPreview(result)))
+      .catch((error: unknown) =>
+        settle(() => setPreviewError(error instanceof Error ? error.message : String(error))),
+      );
+  }, [rpc, threadId, upToSeq, preview]);
 
   // `pending` swaps the button for the progress rail, but only on the next
   // render — a second activation in the same tick still gets through. The
@@ -662,11 +686,17 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
                 <div className="flex flex-col gap-1">
                   <p className="truncate text-sm font-medium">{stats.title}</p>
                   <p className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
-                    <span>{stats.turns} {stats.turns === 1 ? "turn" : "turns"}</span>
-                    <span aria-hidden>·</span>
-                    <span>{stats.entries} entries</span>
-                    <span aria-hidden>·</span>
-                    <span>{formatBytes(stats.docBytes)}</span>
+                    {stats.size ? (
+                      <>
+                        <span>{stats.size.turns} {stats.size.turns === 1 ? "turn" : "turns"}</span>
+                        <span aria-hidden>·</span>
+                        <span>{stats.size.entries} entries</span>
+                        <span aria-hidden>·</span>
+                        <span>{formatBytes(stats.size.docBytes)}</span>
+                      </>
+                    ) : (
+                      <span>Long session, read in full when you hand it off</span>
+                    )}
                     {stats.branchName ? (
                       <>
                         <span aria-hidden>·</span>
@@ -741,7 +771,18 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
             {/* Target picker */}
             <div className="flex flex-col gap-2">
               <Label>Continue with</Label>
-              {providers === null ? (
+              {targetsError ? (
+                <Alert variant="destructive">
+                  <AlertTitle>Couldn&apos;t list the agents</AlertTitle>
+                  <AlertDescription className="flex flex-col items-start gap-2">
+                    {targetsError}
+                    <Button size="sm" variant="outline" onClick={() => setTargetsRetry((n) => n + 1)}>
+                      <Icon name="RotateCcw" aria-hidden />
+                      Retry
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              ) : providers === null ? (
                 <div className="grid grid-cols-2 gap-2">
                   <Skeleton className="h-[52px]" />
                   <Skeleton className="h-[52px]" />
@@ -1100,7 +1141,6 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
                 variant="ghost"
                 size="sm"
                 onClick={openPreview}
-                disabled={!stats}
                 className="max-md:pointer-coarse:h-10"
               >
                 <Icon name="FileText" aria-hidden />
@@ -1108,7 +1148,7 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
               </Button>
               <Button
                 onClick={() => void start()}
-                disabled={!providerId || !stats}
+                disabled={!selectedProvider}
                 className="min-w-0 max-md:pointer-coarse:h-10"
               >
                 <span className="truncate">
@@ -1128,12 +1168,14 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
               <DialogDescription>
                 {preview
                   ? `${formatBytes(preview.docBytes)} — transcript preview; delivery adds the event archive and any briefing${preview.truncated ? " (preview shortened)" : ""}`
-                  : "Rendering the document…"}
+                  : previewError
+                    ? "Couldn't render the preview."
+                    : "Rendering the document…"}
               </DialogDescription>
             </DialogHeader>
             <div className="max-h-[65vh] overflow-y-auto rounded-md border bg-muted/30 p-4">
               {previewError ? (
-                <p className="text-sm text-destructive">Couldn&apos;t render the preview.</p>
+                <p className="text-sm text-destructive">{previewError}</p>
               ) : preview ? (
                 <Markdown content={preview.doc} />
               ) : (

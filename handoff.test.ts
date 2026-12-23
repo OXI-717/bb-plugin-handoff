@@ -505,3 +505,62 @@ describe("startHandoff", () => {
     expect(keys.some((key) => key.endsWith(":thr_new"))).toBe(true);
   });
 });
+
+describe("startHandoff when the connection to bb drops", () => {
+  const request = { sourceThreadId: "thr_src", providerId: "codex", workspace: "reuse" as const };
+
+  /** Drop the connection on the first `times` calls of one sdk method, and count its calls. */
+  function dropConnection(bb: BbPluginApi, path: string, times = Infinity) {
+    const names = path.split(".");
+    const method = names.pop()!;
+    // deno-lint-ignore no-explicit-any
+    const area = names.reduce((at: any, name) => at[name], bb.sdk);
+    const original = area[method];
+    const seen = { calls: 0 };
+    area[method] = async (args: unknown) => {
+      if (++seen.calls <= times) {
+        throw Object.assign(new TypeError("fetch failed"), {
+          cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+        });
+      }
+      return original(args);
+    };
+    return seen;
+  }
+
+  it.each(["threads.get", "environments.get", "threads.events.list"])(
+    "repeats the read %s and still starts exactly one thread",
+    async (path) => {
+      const { bb, calls } = makeFakeBb();
+      const seen = dropConnection(bb, path, 1);
+      await expect(startHandoff(bb, request)).resolves.toMatchObject({ newThreadId: "thr_new" });
+      expect(seen.calls).toBeGreaterThan(1);
+      expect(calls.filter((call) => call.method === "threads.spawn")).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ["projects.attachments.upload", /No thread was started, so it is safe to try again/],
+    ["threads.spawn", /may exist already.*"Handoff: Build feature X"/],
+  ])("never repeats %s, and says what that leaves behind", async (path, message) => {
+    const { bb, calls } = makeFakeBb();
+    const seen = dropConnection(bb, path);
+    await expect(startHandoff(bb, request)).rejects.toThrow(message);
+    expect(seen.calls).toBe(1);
+    const failure = calls.filter((call) => call.method === "realtime:handoff:progress").at(-1)!.args;
+    expect(failure).toMatchObject({ stage: "failed", message: expect.stringMatching(message) });
+  });
+
+  it("asks for the briefing once and goes on without it", async () => {
+    const { bb } = makeFakeBb();
+    const seen = dropConnection(bb, "threads.send");
+    const result = await startHandoff(bb, { ...request, briefing: true });
+    expect(result).toMatchObject({ newThreadId: "thr_new", briefing: "skipped-unanswered" });
+    expect(seen.calls).toBe(1);
+  });
+
+  it("passes on what bb itself answered", async () => {
+    const { bb } = makeFakeBb({ spawnError: new Error("HTTP 400: Unknown provider") });
+    await expect(startHandoff(bb, request)).rejects.toThrow(/^HTTP 400: Unknown provider$/);
+  });
+});

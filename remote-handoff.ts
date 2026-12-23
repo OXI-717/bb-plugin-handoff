@@ -1,5 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {z} from 'zod';
+import {MACHINE_READ_TIMEOUT_MS,NoAnswerError,readFromBb} from './bb-read';
 import {packRemoteArchive,remoteArchiveInstructions,REMOTE_SOURCE_BYTES,REMOTE_SOURCE_EVENTS} from './remote-archive';
 import type {BbPluginApi} from '@get-bb/plugin-sdk';
 
@@ -24,16 +25,19 @@ export const remoteRpcShape={
 };
 const sha=(bytes:Uint8Array|string)=>createHash('sha256').update(bytes).digest('hex');
 const mimeExtensions:Record<string,string[]>={'text/plain':['txt'],'text/markdown':['md'],'application/json':['json'],'application/x-ndjson':['jsonl'],'application/pdf':['pdf'],'image/png':['png'],'image/jpeg':['jpg','jpeg'],'image/gif':['gif'],'image/webp':['webp']};
-export async function captureRemoteSnapshot(bb:BbPluginApi,input:z.infer<typeof scope>,resolveAttachments=true){
- const thread=await bb.sdk.threads.get({threadId:input.threadId});
+export async function captureRemoteSnapshot(bb:BbPluginApi,input:z.infer<typeof scope>,resolveAttachments=true,signal?:AbortSignal){
+ // A session on a remote server is read through that server, hence the longer limit.
+ const read=<T>(what:string,request:(stop:AbortSignal)=>Promise<T>)=>readFromBb(what,request,{signal,timeoutMs:MACHINE_READ_TIMEOUT_MS});
+ const thread=await read('the source thread',stop=>bb.sdk.threads.get({threadId:input.threadId,signal:stop}));
  if(thread.id!==input.threadId||!id('proj').safeParse(thread.projectId).success)throw Error('Source thread identity changed');
- const latest=await bb.sdk.threads.events.list({threadId:input.threadId,limit:'1',order:'desc'});
+ const latest=await read('the saved history',stop=>bb.sdk.threads.events.list({threadId:input.threadId,limit:'1',order:'desc',signal:stop}));
  const newest=latest[0]?.seq??0;
  const cutoff=Math.min(input.upToSeq??newest,newest);
  if(!Number.isSafeInteger(cutoff)||cutoff<1)throw Error('No saved events to transfer');
  const rows:any[]=[];let cursor=0,total=0;
  while(cursor<cutoff){
-  const page=await bb.sdk.threads.events.list({threadId:input.threadId,afterSeq:String(cursor),limit:'100',order:'asc'});
+  const page=await read('the saved history',stop=>bb.sdk.threads.events.list({threadId:input.threadId,afterSeq:String(cursor),limit:'100',order:'asc',signal:stop}));
+  // Servers may send fewer events than asked for; only an empty page has nothing after it.
   if(!page.length)break;
   for(const row of page){
    if(!Number.isSafeInteger(row.seq)||row.seq<=cursor||row.threadId!==input.threadId)throw Error('Invalid source event identity or sequence');
@@ -41,7 +45,6 @@ export async function captureRemoteSnapshot(bb:BbPluginApi,input:z.infer<typeof 
    total+=Buffer.byteLength(JSON.stringify(row)+'\n');if(total>REMOTE_SOURCE_BYTES||rows.length>=REMOTE_SOURCE_EVENTS)throw Error('Saved history exceeds the 128 MiB/250,000-event preparation budget; no transfer was started');
    rows.push(row);
   }
-  if(page.length<100)break;
  }
  if(!rows.length||rows.at(-1).seq!==cutoff)throw Error('Source snapshot boundary is missing; prepare again');
  const archive=Buffer.from(rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
@@ -66,7 +69,7 @@ export async function captureRemoteSnapshot(bb:BbPluginApi,input:z.infer<typeof 
   if(readCount>=14||readBytes>=16*1024*1024){unavailable++;continue;}
   readCount++;
   try{
-   const value=await bb.sdk.projects.attachments.read({projectId:thread.projectId,path:item.path});
+   const value=await read('an attachment',stop=>bb.sdk.projects.attachments.read({projectId:thread.projectId,path:item.path,signal:stop}));
    readBytes+=value.bytes.byteLength;
    const ext=(item.path.split('.').at(-1)??'').toLowerCase();
    // MIME lookup tables differ for JSONL; the extension plus UTF-8 content is
@@ -75,19 +78,29 @@ export async function captureRemoteSnapshot(bb:BbPluginApi,input:z.infer<typeof 
    if(mimeType==='application/x-ndjson')new TextDecoder('utf-8',{fatal:true}).decode(value.bytes);
    if(!mimeExtensions[mimeType]?.includes(ext)||value.sizeBytes!==value.bytes.byteLength||readBytes>16*1024*1024)throw Error('Unsupported attachment');
    attachments.push(attachment.parse({...item,mimeType,sizeBytes:value.sizeBytes,sha256:sha(value.bytes)}));
-  }catch{unavailable++;}
+  }catch(error){
+   // Counted as unavailable, a file nobody could ask about would be left behind unnoticed.
+   if(error instanceof NoAnswerError||signal?.aborted)throw error;
+   unavailable++;
+  }
  }
  return {sourceThreadId:thread.id,sourceProjectId:thread.projectId,title:thread.title??thread.titleFallback??'Conversation',eventCount:rows.length,cutoff,bytes:archive.length,attachments,unavailable,archiveFileCount:archiveFiles.length,packedBytes:archiveFiles.reduce((n,f)=>n+f.bytes.byteLength,0),archive,archiveFiles,digest:sha(archive)};
 }
+/** What bb tells a handler about its caller; the signal aborts when they are gone. */
+type Caller={experimental_signal?:AbortSignal};
 export function createRemoteHandlers(bb:BbPluginApi){
- async function call<T>(method:string,input:unknown,outputSchema:z.ZodType<T>):Promise<T>{
-  return bb.sdk.plugins.callRpc({pluginId:'federation-pilot',method,input:input as any,outputSchema});
+ async function call<T>(method:string,input:unknown,outputSchema:z.ZodType<T>,signal?:AbortSignal):Promise<T>{
+  return bb.sdk.plugins.callRpc({pluginId:'federation-pilot',method,input:input as any,outputSchema,...(signal?{signal}:{})});
  }
+ // For the methods that only read. begin, upload and commit go through call(), once:
+ // without an answer, the remote server may still have done what it was asked to.
+ const ask=<T>(what:string,method:string,input:unknown,outputSchema:z.ZodType<T>,caller?:Caller)=>
+  readFromBb(what,stop=>call(method,input,outputSchema,stop),{signal:caller?.experimental_signal,timeoutMs:MACHINE_READ_TIMEOUT_MS});
  function sourceApi(source?:z.infer<typeof sourceScope>):BbPluginApi{
   if(!source)return bb;
   const read=(input:any)=>call('handoffSource',{...source,threadId:input.threadId,
    ...(input.afterSeq!==undefined?{afterSeq:Number(input.afterSeq)}:{}),
-   limit:Number(input.limit??1),order:input.order??'desc'},z.object({thread:z.any(),events:z.array(z.any())}));
+   limit:Number(input.limit??1),order:input.order??'desc'},z.object({thread:z.any(),events:z.array(z.any())}),input.signal);
   return {sdk:{threads:{get:async(input:any)=>(await read(input)).thread,
    events:{list:async(input:any)=>(await read(input)).events}},projects:{attachments:{read:async()=>{throw Error('Remote attachment bytes are not copied');}}}}} as unknown as BbPluginApi;
  }
@@ -108,14 +121,16 @@ export function createRemoteHandlers(bb:BbPluginApi){
     const phase=async(value:string)=>{fence(signal);row.phase=value;await bb.storage.kv.set(key(input.snapshotId),row);fence(signal);};
     await phase('Checking saved history and selected files');
     if(Date.now()-row.createdAt>30*60*1000)throw Error('Snapshot expired; prepare again');
-    const captured=await captureRemoteSnapshot(sourceApi(row.source),{threadId:row.summary.sourceThreadId,upToSeq:row.summary.cutoff},false);
+    // Reading ends with the plugin, and says so the way a stop between two steps does.
+    const untilStopped=<T>(reading:Promise<T>)=>reading.catch(error=>{fence(signal);throw error;});
+    const captured=await untilStopped(captureRemoteSnapshot(sourceApi(row.source),{threadId:row.summary.sourceThreadId,upToSeq:row.summary.cutoff},false,signal));
     if(captured.digest!==row.digest||captured.sourceProjectId!==row.summary.sourceProjectId)throw Error('Source changed; prepare again');
     if(new Set(input.attachments).size!==input.attachments.length)throw Error('Duplicate attachment selection');
     const names:string[]=[];
     const files:Array<{name:string,mimeType:string,bytes:Uint8Array}>=[];
     for(const index of input.attachments){
      const item=row.summary.attachments[index];if(!item)throw Error('Attachment outside snapshot');
-     const original=await bb.sdk.projects.attachments.read({projectId:captured.sourceProjectId,path:item.path});
+     const original=await untilStopped(readFromBb('an attachment',stop=>bb.sdk.projects.attachments.read({projectId:captured.sourceProjectId,path:item.path,signal:stop}),{signal}));
      const originalMime=item.path.toLowerCase().endsWith('.jsonl')?'application/x-ndjson':original.mimeType;
      if(original.sizeBytes!==item.sizeBytes||original.bytes.byteLength!==item.sizeBytes||originalMime!==item.mimeType||sha(original.bytes)!==item.sha256)throw Error('Attachment changed or is unavailable');
      // Keep a safe transfer name; never turn an original path into a host read.
@@ -160,10 +175,10 @@ export function createRemoteHandlers(bb:BbPluginApi){
   },
  });
  return {
-  remoteTargets:()=>call('handoffTargets',null,servers),
-  remoteOptions:(input:z.infer<typeof target>&{providerId?:string})=>call('handoffOptions',input,options),
-  async remotePrepare(input:z.infer<typeof scope>){
-   const captured=await captureRemoteSnapshot(sourceApi(input.source),input),{archive,digest,archiveFiles,...summary}=captured;
+  remoteTargets:(_input?:null,caller?:Caller)=>ask('the remote servers','handoffTargets',null,servers,caller),
+  remoteOptions:(input:z.infer<typeof target>&{providerId?:string},caller?:Caller)=>ask('the agents on the remote server','handoffOptions',input,options,caller),
+  async remotePrepare(input:z.infer<typeof scope>,caller?:Caller){
+   const captured=await captureRemoteSnapshot(sourceApi(input.source),input,true,caller?.experimental_signal),{archive,digest,archiveFiles,...summary}=captured;
    const value={...summary,snapshotId:randomUUID()};
    await bb.storage.kv.set(key(value.snapshotId),{source:input.source,summary:value,digest,createdAt:Date.now(),state:'prepared'} satisfies Snapshot);
    return value;
@@ -190,6 +205,6 @@ export function createRemoteHandlers(bb:BbPluginApi){
     return {state:'queued',phase:'Queued',error:null,operation:null};
    }finally{active.delete(input.snapshotId);}
   },
-  async remoteStatus({snapshotId}:{snapshotId:string}){const row=await load(snapshotId);const interrupted=['queued','starting'].includes(row.state)&&(row.generation!==generation||stopping||!pending.has(snapshotId)&&!active.has(snapshotId));return {state:interrupted?'uncertain':row.state,phase:row.phase??row.state,error:interrupted?'Plugin stopped or restarted; the transfer was not repeated':row.error??null,operation:row.operationId?await call('handoffStatus',{operationId:row.operationId},result):null};},
+  async remoteStatus({snapshotId}:{snapshotId:string},caller?:Caller){const row=await load(snapshotId);const interrupted=['queued','starting'].includes(row.state)&&(row.generation!==generation||stopping||!pending.has(snapshotId)&&!active.has(snapshotId));return {state:interrupted?'uncertain':row.state,phase:row.phase??row.state,error:interrupted?'Plugin stopped or restarted; the transfer was not repeated':row.error??null,operation:row.operationId?await ask('the state of the transfer','handoffStatus',{operationId:row.operationId},result,caller):null};},
  };
 }

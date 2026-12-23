@@ -2,6 +2,7 @@
 // provider-independent transcript, plus locate the provider's native session
 // file (Claude Code / Codex) for raw-fidelity reference.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { readFromBb } from "./bb-read";
 import { projectInputs, renderInput } from "./capture-inputs";
 
 export const CAPS = {
@@ -250,6 +251,7 @@ export interface NativeSessionQuery {
 export async function findNativeSessionPath(
   bb: BbPluginApi,
   query: NativeSessionQuery,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   const { providerId, providerThreadId, hostId, workspacePath } = query;
   if (!providerThreadId || !workspacePath) return null;
@@ -261,7 +263,8 @@ export async function findNativeSessionPath(
   const target = nativeSessionTarget(providerId, home, workspacePath, providerThreadId);
   if (!target) return null;
   try {
-    const listing = await bb.sdk.files.list({ hostId, path: target.dir, query: target.query, limit: 100 });
+    const listing = await readFromBb("the provider's session files", (stop) =>
+      bb.sdk.files.list({ hostId, path: target.dir, query: target.query, limit: 100, signal: stop }), { signal });
     const hit = listing.files.find((file) => target.matches(file.path));
     return hit ? `${target.dir}/${hit.path}` : null;
   } catch {
@@ -328,46 +331,64 @@ export interface CaptureOptions {
    * one chat message (`ThreadChatMessageReference.sourceSeqEnd`).
    */
   untilSeq?: number;
+  /** Stops the capture. A handoff passes none: once started, it reads to the end. */
+  signal?: AbortSignal;
 }
 
 // BB rejects event pages larger than 100; page through the complete history.
 const EVENT_PAGE_SIZE = 100;
+
+/** The source thread, and the environment it runs in while bb still has one. */
+export async function readThread(bb: BbPluginApi, threadId: string, signal?: AbortSignal) {
+  // deno-lint-ignore no-explicit-any
+  const thread = (await readFromBb("the source thread", (stop) =>
+    bb.sdk.threads.get({ threadId, signal: stop }), { signal })) as any;
+  const environmentId: string | null = thread.environmentId ?? null;
+  if (environmentId === null) return { thread, environmentId, environment: null };
+  try {
+    const environment = await readFromBb("the source thread's workspace", (stop) =>
+      bb.sdk.environments.get({ environmentId, signal: stop }), { signal });
+    return { thread, environmentId, environment };
+  } catch (error) {
+    // Only bb can say that the workspace is gone, and then the events stand on
+    // their own. Any other failure must surface: a handoff that lost track of the
+    // source machine could start on the wrong one, or leave uncommitted work behind.
+    if ((error as { status?: unknown } | null)?.status !== 404) throw error;
+    return { thread, environmentId, environment: null };
+  }
+}
 
 export async function captureThread(
   bb: BbPluginApi,
   threadId: string,
   options?: CaptureOptions,
 ): Promise<CapturedSession> {
-  // deno-lint-ignore no-explicit-any
-  const thread = (await bb.sdk.threads.get({ threadId })) as any;
-  const environmentId: string | null = thread.environmentId ?? null;
-  let workspacePath: string | null = null;
-  let branchName: string | null = null;
-  let hostId: string | undefined;
-  if (environmentId) {
-    try {
-      const environment = await bb.sdk.environments.get({ environmentId });
-      workspacePath = environment.path;
-      branchName = environment.branchName;
-      hostId = environment.hostId;
-    } catch {
-      // Environment may be destroyed; capture still works from events.
-    }
-  }
+  const signal = options?.signal;
+  const { thread, environmentId, environment } = await readThread(bb, threadId, signal);
+  const workspacePath = environment?.path ?? null;
+  const branchName = environment?.branchName ?? null;
+  const hostId = environment?.hostId;
 
+  const listEvents = async (query: { afterSeq?: string; limit: string; order?: "desc" }) =>
+    (await readFromBb("the session's history", (stop) =>
+      bb.sdk.threads.events.list({ threadId, ...query, signal: stop }), { signal })) as unknown as EventRowLike[];
+
+  // The capture ends at the newest event there is now. A source that is still
+  // working adds events while they are being read, so reading until nothing is
+  // left would follow it for as long as it keeps going.
+  const newestSeq = (await listEvents({ order: "desc", limit: "1" }))[0]?.seq ?? 0;
   const rows: EventRowLike[] = [];
-  let afterSeq: string | undefined;
+  let readSeq = 0;
   const untilSeq = options?.untilSeq ?? null;
   // A partial capture anchored at a user message ends at that message's request
   // event; bb accepts or rejects it a few events later. Keep reading past the
   // cutoff for those verdicts only, so the input is not shown as unconfirmed.
   const awaitingVerdict = new Set<string>();
-  for (;;) {
-    const page = (await bb.sdk.threads.events.list({
-      threadId,
-      afterSeq,
-      limit: String(EVENT_PAGE_SIZE),
-    })) as unknown as EventRowLike[];
+  while (readSeq < newestSeq) {
+    const page = await listEvents({ afterSeq: String(readSeq), limit: String(EVENT_PAGE_SIZE) });
+    // The server may cap pages below the requested limit, so a short page does
+    // not prove the stream is exhausted. An empty one does.
+    if (page.length === 0) break;
     for (const row of page) {
       const verdictFor = row.type === "turn/input/accepted" ? row.data?.clientRequestId
         : row.type === "client/turn/rejected" ? row.data?.requestId : undefined;
@@ -382,17 +403,14 @@ export async function captureThread(
         rows.push(row);
       }
     }
-    // Stop only on an empty page: the server may cap pages below the requested
-    // limit, so a short page does not prove the stream is exhausted.
-    if (page.length === 0) break;
-    // Past the cutoff, only verdicts for in-scope requests are still relevant.
-    if (untilSeq != null && page[page.length - 1]!.seq > untilSeq && awaitingVerdict.size === 0) break;
     const lastSeq = page[page.length - 1]!.seq;
     // A cursor that does not advance would page forever.
-    if (!Number.isSafeInteger(lastSeq) || (afterSeq !== undefined && lastSeq <= Number(afterSeq))) {
+    if (!Number.isSafeInteger(lastSeq) || lastSeq <= readSeq) {
       throw new Error("Thread event pagination did not advance; refusing an incomplete capture.");
     }
-    afterSeq = String(lastSeq);
+    readSeq = lastSeq;
+    // Past the cutoff, only verdicts for in-scope requests are still relevant.
+    if (untilSeq != null && readSeq >= untilSeq && awaitingVerdict.size === 0) break;
   }
 
   const { entries, providerThreadId, turns } = projectEvents(rows);
@@ -407,7 +425,7 @@ export async function captureThread(
     providerThreadId,
     hostId,
     workspacePath,
-  });
+  }, signal);
 
   return {
     rawEvents: rows,

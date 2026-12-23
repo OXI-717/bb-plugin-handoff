@@ -2,6 +2,7 @@
 // document, upload it as a project attachment, and spawn the target-provider
 // thread seeded with it.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { isUnanswered, readFromBb } from "./bb-read";
 import { CAPS, captureThread, type CapturedSession, type TranscriptEntry } from "./capture";
 import { archiveManifest, buildEventArchive, fidelitySummary, type ArchivePart } from "./archive";
 import {
@@ -157,7 +158,8 @@ async function requestBriefing(
 ): Promise<{ text: string | null; outcome: BriefingOutcome }> {
   try {
     // deno-lint-ignore no-explicit-any
-    const thread = (await bb.sdk.threads.get({ threadId })) as any;
+    const thread = (await readFromBb("the source thread", (signal) =>
+      bb.sdk.threads.get({ threadId, signal }))) as any;
     if (thread.status !== "idle") return { text: null, outcome: "skipped-busy" };
     if (thread.hasPendingInteraction) return { text: null, outcome: "skipped-blocked" };
   } catch {
@@ -564,13 +566,24 @@ export async function startHandoff(bb: BbPluginApi, request: HandoffRequest): Pr
     );
   }
   inFlightHandoffs.add(request.sourceThreadId);
+  let spawning: string | null = null;
   const publish = (stage: string, extra?: Record<string, unknown>) =>
     bb.realtime.publish(REALTIME_CHANNEL, { sourceThreadId: request.sourceThreadId, stage, ...extra });
   try {
-    return await runHandoff(bb, request, publish);
+    return await runHandoff(bb, request, publish, (title) => {
+      spawning = title;
+    });
   } catch (error) {
-    publish("failed", { message: error instanceof Error ? error.message : String(error) });
-    throw error;
+    // Reads were already repeated; what is left is a write bb never answered.
+    // Repeating that could start a second thread, so say where it stands instead.
+    const failure = !isUnanswered(error) ? error : new TransferError(
+      spawning === null
+        ? "The connection to bb was lost during the handoff. No thread was started, so it is safe to try again."
+        : `The connection to bb was lost while the new thread was starting, so it may exist already. Look for "${spawning}" in the thread list before you hand off again.`,
+      { cause: error },
+    );
+    publish("failed", { message: failure instanceof Error ? failure.message : String(failure) });
+    throw failure;
   } finally {
     inFlightHandoffs.delete(request.sourceThreadId);
   }
@@ -580,6 +593,8 @@ async function runHandoff(
   bb: BbPluginApi,
   request: HandoffRequest,
   publish: (stage: string, extra?: Record<string, unknown>) => void,
+  /** Called right before the thread is requested: from then on it may exist. */
+  onSpawn: (title: string) => void,
 ): Promise<HandoffResult> {
   publish("capturing");
   const captured = await captureThread(bb, request.sourceThreadId, { untilSeq: request.untilSeq });
@@ -613,7 +628,13 @@ async function runHandoff(
   let patchPath: string | null = null;
   if (transfer.crossMachine && captured.environmentId) {
     publish("working-state");
-    working = await captureWorkingState(bb, captured.environmentId);
+    try {
+      working = await captureWorkingState(bb, captured.environmentId);
+    } catch (error) {
+      transfer.notes.push(
+        `The git state of the source workspace could not be read, so any uncommitted changes on ${transfer.sourceHostName ?? "the source machine"} did not travel. Check there before redoing that work. (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
     if (working?.patch && transfer.hostId) {
       patchPath = await deliverPatch(bb, {
         hostId: transfer.hostId,
@@ -659,6 +680,8 @@ async function runHandoff(
   }
 
   publish("spawning");
+  const title = `${captured.untilSeq != null ? "Handoff from message" : "Handoff"}: ${captured.title}`;
+  onSpawn(title);
   const thread = await bb.sdk.threads.spawn({
     projectId,
     providerId: request.providerId,
@@ -670,7 +693,7 @@ async function runHandoff(
     ...(request.model ? { model: request.model } : {}),
     ...(request.reasoningLevel ? { reasoningLevel: request.reasoningLevel } : {}),
     environment,
-    title: `${captured.untilSeq != null ? "Handoff from message" : "Handoff"}: ${captured.title}`,
+    title,
     input: [
       {
         type: "text",

@@ -40,6 +40,9 @@ can still contain private data: only transfer a source you intend to share.
   issued call may still finish. Queued/in-flight work is never replayed after a
   reload; its saved snapshot and operation ID remain available through status.
   A queued acknowledgement does not confirm upload or session creation.
+- Reading history, attachments, destinations and transfer status is repeated when
+  the connection to BB drops, up to three tries. An attachment BB still did not
+  answer for fails the preparation instead of being listed as unsupported.
 - Upload/create calls have no automatic retry. State persists in both plugins.
   An interrupted transfer can leave uploaded files or a created thread remotely.
   Use **Check transfer status** before manually starting another transfer.

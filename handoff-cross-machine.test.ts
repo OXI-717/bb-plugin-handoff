@@ -227,6 +227,38 @@ describe("startHandoff across machines", () => {
     expect(uploadedDoc(calls)).toContain("could NOT be carried over");
   });
 
+  it("says so when it could not find out whether the source has uncommitted work", async () => {
+    const { bb, calls } = makeFakeBb({ dirty: true });
+    bb.sdk.plugins.callRpc = async () => { throw new Error("host plugin call exceeded its deadline"); };
+    const result = await startHandoff(bb, {
+      sourceThreadId: "thr_src",
+      providerId: "codex",
+      workspace: "checkout",
+      machine: "mini",
+    });
+    expect(result.newThreadId).toBe("thr_new");
+    // Both the user and the receiving agent have to hear it: silence reads as
+    // "nothing was left behind".
+    for (const text of [result.notes.join(" "), uploadedDoc(calls)]) {
+      expect(text).toMatch(/could not be read.*uncommitted changes on Vedrans-MacBook-Pro did not travel/);
+      expect(text).toContain("exceeded its deadline");
+    }
+  });
+
+  it("writes the patch once, even when the connection drops", async () => {
+    const { bb } = makeFakeBb({ dirty: true });
+    let writes = 0;
+    bb.sdk.files.write = async () => { writes++; throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } }); };
+    const result = await startHandoff(bb, {
+      sourceThreadId: "thr_src",
+      providerId: "codex",
+      workspace: "checkout",
+      machine: "mini",
+    });
+    expect(writes).toBe(1);
+    expect(result.notes.join(" ")).toMatch(/could not be written to mini/);
+  });
+
   it("does not look for a working tree when the machine does not change", async () => {
     const { bb, calls } = makeFakeBb({ dirty: true });
     const result = await startHandoff(bb, {

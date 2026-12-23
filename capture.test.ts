@@ -105,9 +105,10 @@ describe("captureThread pagination", () => {
         item: { id: `msg_${index}`, type: "agentMessage", text: `Message ${index}` },
       },
     } satisfies Awaited<ReturnType<ListEvents>>[number]));
-    const list = vi.fn<ListEvents>(async ({ afterSeq, limit }) => {
+    const list = vi.fn<ListEvents>(async ({ afterSeq, limit, order }) => {
       const pageSize = Number(limit);
       if (pageSize > 100) throw new Error("Thread event limit cannot exceed 100");
+      if (order === "desc") return events.slice(-pageSize).reverse();
       return events.filter((event) => event.seq > Number(afterSeq ?? 0)).slice(0, Math.min(pageSize, serverCap));
     });
     const bb = {
@@ -134,6 +135,10 @@ describe("captureThread paging guards", () => {
     id: `evt_${seq}`, threadId: "thr_1", scope: { kind: "thread" }, seq, createdAt: seq, type: "item/completed",
     data: { providerThreadId: "session_1", item: { id: `msg_${seq}`, type: "agentMessage", text: `Message ${seq}` } },
   } satisfies Awaited<ReturnType<ListEvents>>[number]);
+  /** bb's event list with pages capped at 50. */
+  const listOf = (events: ReturnType<typeof event>[]) => vi.fn<ListEvents>(async ({ afterSeq, order }) =>
+    order === "desc" ? events.slice(-1)
+      : events.filter((row) => row.seq > Number(afterSeq ?? 0)).slice(0, 50));
   const api = (list: ListEvents) => ({
     sdk: { threads: {
       get: async () => ({ id: "thr_1", providerId: "codex", environmentId: null }),
@@ -144,11 +149,11 @@ describe("captureThread paging guards", () => {
 
   it("stops at untilSeq inside a later capped page", async () => {
     const events = Array.from({ length: 120 }, (_, index) => event(index + 1));
-    const list = vi.fn<ListEvents>(async ({ afterSeq }) =>
-      events.filter((row) => row.seq > Number(afterSeq ?? 0)).slice(0, 50));
+    const list = listOf(events);
     const captured = await captureThread(api(list), "thr_1", { untilSeq: 75 });
     expect(captured.eventCount).toBe(75);
-    expect(list).toHaveBeenCalledTimes(2);
+    // Finding the newest event, then two pages.
+    expect(list).toHaveBeenCalledTimes(3);
   });
 
   it("keeps the acceptance of the request a partial capture ends at", async () => {
@@ -162,17 +167,16 @@ describe("captureThread paging guards", () => {
       at(72, "turn/input/accepted", { clientRequestId: "creq_later" }),
       event(73),
     ];
-    const list = vi.fn<ListEvents>(async ({ afterSeq }) =>
-      events.filter((row) => row.seq > Number(afterSeq ?? 0)).slice(0, 50));
+    const list = listOf(events);
     const captured = await captureThread(api(list), "thr_1", { untilSeq: 10 });
     expect(captured.entries.at(-1)).toMatchObject({ kind: "user", body: "Ship it" });
     expect(captured.eventCount).toBe(11);
   });
 
   it("fails instead of looping when the server ignores the cursor", async () => {
-    const list = vi.fn<ListEvents>(async () => [event(1), event(2)]);
+    const list = vi.fn<ListEvents>(async ({ order }) => (order === "desc" ? [event(9)] : [event(1), event(2)]));
     await expect(captureThread(api(list), "thr_1")).rejects.toThrow("did not advance");
-    expect(list).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenCalledTimes(3);
   });
 });
 

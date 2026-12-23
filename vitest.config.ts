@@ -1,3 +1,9 @@
-import {defineConfig} from 'vitest/config';
-import {fileURLToPath} from 'node:url';
-export default defineConfig({resolve:{alias:{'@get-bb/plugin-sdk/app':fileURLToPath(new URL('./tests/sdk-app-stub.ts',import.meta.url))}}});
+import { fileURLToPath } from "node:url";
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  resolve: {
+    // "@/…" is the root of this repository, as in tsconfig.json.
+    alias: [{ find: /^@\//, replacement: fileURLToPath(new URL("./", import.meta.url)) }],
+  },
+});

@@ -140,6 +140,21 @@ describe("planTransfer", () => {
     expect(result.notes).toEqual([]);
   });
 
+  it("says so when it could not check the branch there", async () => {
+    const bb = makeBb();
+    bb.sdk.projects.branches = async () => { throw new Error("HTTP 504: machine did not answer"); };
+    const result = await plan(bb, "worktree", "mini");
+    expect(result.baseBranch).toBeNull();
+    // Not "does not exist": that would send the user off to push a branch that is there.
+    expect(result.notes[0]).toMatch(/could not check whether branch `feature-x` exists on mini/i);
+  });
+
+  it("does not mistake an unreadable project list for a missing checkout", async () => {
+    const bb = makeBb();
+    bb.sdk.projects.list = async () => { throw new Error("HTTP 500: Internal error"); };
+    await expect(plan(bb, "checkout", "mini")).rejects.toThrow("Internal error");
+  });
+
   it("needs nothing from the project for a personal workspace", async () => {
     const bb = makeBb({ sources: [] });
     const result = await plan(bb, "personal", "mini");
@@ -304,11 +319,35 @@ describe("captureWorkingState", () => {
     expect(state?.files).toHaveLength(2);
   });
 
-  it("returns null when the environment cannot be inspected", async () => {
+  it("returns null for a workspace that is not a git repository", async () => {
+    const { bb } = makeStatusBb({ outcome: "not_applicable", reason: "non_git_environment", message: "Not a git repository" });
+    expect(await captureWorkingState(bb, "env_1")).toBeNull();
+  });
+
+  it("fails when the git state cannot be read, which is not the same as nothing to carry", async () => {
     const { bb } = makeStatusBb({
       outcome: "unavailable",
       failure: { code: "path_not_found", workspacePath: "/gone", message: "Workspace is missing" },
     });
-    expect(await captureWorkingState(bb, "env_1")).toBeNull();
+    await expect(captureWorkingState(bb, "env_1")).rejects.toThrow("Workspace is missing");
+
+    const slow = makeStatusBb(DIRTY_STATUS);
+    slow.bb.sdk.plugins.callRpc = async () => { throw new Error("host plugin call exceeded its deadline"); };
+    await expect(captureWorkingState(slow.bb, "env_1")).rejects.toThrow("exceeded its deadline");
+  });
+
+  it("asks git again when the connection is dropped, for the status and for the patch", async () => {
+    const { bb, gitCalls } = makeStatusBb(DIRTY_STATUS, diffResult("--- a/src/a.ts\n+++ b/src/a.ts\n"));
+    const callRpc = bb.sdk.plugins.callRpc;
+    const failed = new Set<string>();
+    bb.sdk.plugins.callRpc = async (args) => {
+      if (!failed.has(args.method)) {
+        failed.add(args.method);
+        throw Object.assign(new TypeError("fetch failed"), { cause: { code: "UND_ERR_SOCKET" } });
+      }
+      return callRpc(args);
+    };
+    expect((await captureWorkingState(bb, "env_1"))?.patch).toContain("src/a.ts");
+    expect(gitCalls.map((call) => call.method)).toEqual(["workspaceStatus", "diff"]);
   });
 });
