@@ -1,7 +1,7 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {packRemoteArchive,remoteArchiveInstructions,REMOTE_SOURCE_BYTES,REMOTE_SOURCE_EVENTS} from './remote-archive';
-import type {BbPluginApi} from '@bb/plugin-sdk';
+import type {BbPluginApi} from '@get-bb/plugin-sdk';
 
 const id=(prefix:string)=>z.string().regex(new RegExp(`^${prefix}_[a-z0-9]+$`));
 const target=z.object({serverId:z.string().regex(/^[a-z][a-z0-9-]{0,39}$/),projectId:id('proj').refine(v=>v!=='proj_personal'),hostId:id('host'),environmentId:id('env')}).strict();

@@ -1,13 +1,15 @@
 // Shared adoption engine used by both the CLI command and the frontend RPC.
 import * as fs from "node:fs";
 import * as os from "node:os";
-import type { BbPluginApi } from "@bb/plugin-sdk";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { deriveHomeDir } from "../capture";
 import type { ReasoningLevel } from "../handoff";
 import { listMachines, matchMachine } from "../machines";
 import { ADAPTERS, getAdapter, resolveAgentId } from "./agents";
+import { OPENCODE_SKIPPED_NOTICE, OpencodeReaderMissing } from "./agents/opencode";
 import {
   findRemoteSession,
+  hostExec,
   listRemoteSessions,
   readRemoteSession,
   type RemoteContext,
@@ -15,21 +17,38 @@ import {
 import type { AgentAdapter, AgentId, FoundSession, ParsedSession } from "./transcript";
 import type { SessionSummary } from "./transcript";
 
+/**
+ * Every adoptable session for a directory. An agent whose store this machine
+ * cannot read is left out of an all-agent listing with a line in `notices`;
+ * asked for by name, it is an error.
+ */
 export async function collectSessions(
   cwd: string,
   agentFilter?: string,
-): Promise<SessionSummary[] | { error: string }> {
+  notices: string[] = [],
+): Promise<SessionSummary[] | { error: string; code?: string }> {
   let adapters = ADAPTERS;
   if (agentFilter) {
     const id = resolveAgentId(agentFilter);
     if (!id) {
-      return { error: `Unknown agent "${agentFilter}". Supported: claude, codex, gemini, opencode.` };
+      return { error: `Unknown agent "${agentFilter}". Supported: claude, codex, gemini, opencode, pi.` };
     }
     adapters = [getAdapter(id)];
   }
-  const sessions = (await Promise.all(adapters.map((adapter) => adapter.list(cwd)))).flat();
-  sessions.sort((a, b) => b.modifiedAtMs - a.modifiedAtMs);
-  return sessions;
+  try {
+    const sessions = (await Promise.all(adapters.map((adapter) =>
+      adapter.list(cwd).catch((error: unknown) => {
+        if (agentFilter || !(error instanceof OpencodeReaderMissing)) throw error;
+        notices.push(OPENCODE_SKIPPED_NOTICE);
+        return [];
+      }),
+    ))).flat();
+    sessions.sort((a, b) => b.modifiedAtMs - a.modifiedAtMs);
+    return sessions;
+  } catch (error) {
+    if (error instanceof OpencodeReaderMissing) return { error: error.message, code: "read-failed" };
+    throw error;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -51,6 +70,7 @@ export function parseAdoptQuery(text: string): ParsedQuery {
   else if (/\bclaude\b/i.test(trimmed)) agentHint = "claude";
   else if (/\bcodex\b/i.test(trimmed)) agentHint = "codex";
   else if (/\bgemini\b/i.test(trimmed)) agentHint = "gemini";
+  else if (/\bpi\b/i.test(trimmed)) agentHint = "pi";
 
   // OpenCode session ids are `ses_<base62>` — not hex, so match them first.
   const sesId = trimmed.match(/\bses_[A-Za-z0-9]{4,}\b/);
@@ -59,7 +79,8 @@ export function parseAdoptQuery(text: string): ParsedQuery {
   const uuid = trimmed.match(UUID_RE);
   if (uuid) return { sessionId: uuid[0].toLowerCase(), agentHint, newest: false };
 
-  const resume = trimmed.match(/(?:--resume(?:=|\s+)|(?:^|\s)-r\s+|\bresume\s+)["'`]?([\w-]+)/i);
+  const resume = trimmed.match(/(?:--resume(?:=|\s+)|(?:^|\s)-r\s+|\bresume\s+)["'`]?([\w-]+)/i)
+    ?? (agentHint === "pi" ? trimmed.match(/--session(?:=|\s+)["'`]?([\w-]+)/i) : null);
   if (resume?.[1] && !resume[1].startsWith("-")) {
     return { sessionId: resume[1], agentHint, newest: false };
   }
@@ -105,7 +126,11 @@ export async function locateSessions(
   }
   const adapters = agentHint ? [getAdapter(agentHint)] : ADAPTERS;
   const found = (await Promise.all(adapters.map((adapter) =>
-    adapter.find(sessionId, { cwdCandidates: [...cwdCandidates] }),
+    adapter.find(sessionId, { cwdCandidates: [...cwdCandidates] }).catch((error: unknown) => {
+      // Searching every store: one that cannot be read here holds no match.
+      if (agentHint || !(error instanceof OpencodeReaderMissing)) throw error;
+      return [];
+    }),
   ))).flat();
   found.sort((a, b) => b.modifiedAtMs - a.modifiedAtMs);
   return found;
@@ -429,7 +454,7 @@ export async function performAdopt(bb: BbPluginApi, options: AdoptOptions): Prom
     return { ok: false, code: "bad-cwd", message: `Directory does not exist on the bb server machine: ${cwd}` };
   }
   const collected = await collectSessions(cwd, options.agent);
-  if ("error" in collected) return { ok: false, code: "bad-agent", message: collected.error };
+  if ("error" in collected) return { ok: false, code: collected.code ?? "bad-agent", message: collected.error };
   if (collected.length === 0) {
     return { ok: false, code: "no-sessions", message: `No agent sessions found for ${cwd}` };
   }
@@ -482,7 +507,13 @@ export async function performAdoptQuery(
         'No session id found in that input. Paste the id itself, or a resume command like "claude --resume <id>" / "codex resume <id>".',
     };
   }
-  const matches = await locateSessions(bb, parsed.sessionId, parsed.agentHint);
+  let matches: FoundSession[];
+  try {
+    matches = await locateSessions(bb, parsed.sessionId, parsed.agentHint);
+  } catch (error) {
+    if (!(error instanceof OpencodeReaderMissing)) throw error;
+    return { ok: false, code: "read-failed", message: error.message };
+  }
   if (matches.length === 0) {
     return {
       ok: false,
@@ -579,9 +610,14 @@ async function resolveRemoteContext(
     };
   }
 
-  // Home directory on that machine: explicit override, else derived from a
-  // project source that lives there.
+  // Ask the target host before guessing from project paths: it may have no
+  // registered sources, or its home may not follow /home or /Users layouts.
   let home = homeOverride?.trim() || null;
+  if (!home) {
+    const output = await hostExec(bb, host.id, 'printf \'%s\' "$HOME"');
+    const candidate = output?.trim();
+    if (candidate?.startsWith("/") && !/[\r\n\0]/.test(candidate)) home = candidate;
+  }
   if (!home) {
     const projects = await bb.sdk.projects.list({ includePersonal: true }).catch(() => []);
     for (const project of projects) {
@@ -611,6 +647,8 @@ export interface RemoteListResult {
   machine: string;
   sessions: FoundSession[];
   error?: string;
+  /** Stores left out of the listing, one line each; the sessions still stand. */
+  notices?: string[];
 }
 
 /** `bb handoff adopt list --machine <host> --cwd <path>`. */
@@ -621,26 +659,32 @@ export async function listRemoteSessionsForDirectory(
   const resolved = await resolveRemoteContext(bb, options.machine, options.home);
   if (!resolved.ok) return { error: resolved.outcome.message ?? "Unknown machine." };
   if (resolved.local) {
-    const collected = await collectSessions(options.cwd, options.agent);
+    const notices: string[] = [];
+    const collected = await collectSessions(options.cwd, options.agent, notices);
     if ("error" in collected) return { error: collected.error };
     return {
       cwd: options.cwd,
       machine: options.machine,
       sessions: collected.map((session) => ({ ...session, cwd: options.cwd })),
+      ...(notices.length ? { notices } : {}),
     };
   }
   let agentFilter: AgentId | null = null;
   if (options.agent) {
     agentFilter = resolveAgentId(options.agent);
     if (!agentFilter) {
-      return { error: `Unknown agent "${options.agent}". Supported: claude, codex, gemini, opencode.` };
+      return { error: `Unknown agent "${options.agent}". Supported: claude, codex, gemini, opencode, pi.` };
     }
   }
-  const { sessions, execFailed } = await listRemoteSessions(resolved.ctx, options.cwd, agentFilter);
+  const { sessions, execFailed, opencodeUnreadable } = await listRemoteSessions(resolved.ctx, options.cwd, agentFilter);
+  const notices = opencodeUnreadable && (!agentFilter || agentFilter === "opencode")
+    ? [`Could not read OpenCode sessions on ${resolved.ctx.hostName}: is sqlite3 installed there?`]
+    : [];
   return {
     cwd: options.cwd,
     machine: resolved.ctx.hostName,
     sessions,
+    ...(notices.length ? { notices } : {}),
     ...(execFailed
       ? {
           error: `Could not run the session scan on ${resolved.ctx.hostName}. Adoption by session id still works.`,

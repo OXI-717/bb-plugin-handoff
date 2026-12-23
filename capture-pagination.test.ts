@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { BbPluginApi } from "@bb/plugin-sdk";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { captureThread } from "./capture";
 
 describe("captureThread event pagination", () => {
@@ -38,6 +38,7 @@ describe("captureThread event pagination", () => {
     const result = await captureThread(bb, "t");
     expect(result.eventCount).toBe(count);
     expect(result.turns).toBe(count);
-    expect(cursors).toEqual(count === 100 ? [0, 100] : [0, 100, 200]);
+    // Only an empty page ends the stream: a short one can be a server-side cap.
+    expect(cursors).toEqual(count === 100 ? [0, 100] : [0, 100, 200, 251]);
   });
 });

@@ -1,7 +1,7 @@
 // Session capture: page a thread's event log and project it into a
 // provider-independent transcript, plus locate the provider's native session
 // file (Claude Code / Codex) for raw-fidelity reference.
-import type { BbPluginApi } from "@bb/plugin-sdk";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { projectInputs, renderInput } from "./capture-inputs";
 
 export const CAPS = {
@@ -11,7 +11,6 @@ export const CAPS = {
   toolResult: 2_500,
   webResult: 1_500,
   diff: 3_000,
-  userMessage: 20_000,
   assistantMessage: 20_000,
   totalDocBytes: 4_000_000,
 } as const;
@@ -68,9 +67,10 @@ function stringifyUnknown(value: unknown, max: number): string {
 function renderItem(item: any): TranscriptEntry | null {
   const nested = Boolean(item.parentToolCallId);
   switch (item.type) {
-    case "userMessage": {
+    // User requirements travel verbatim: fitTranscript keeps them first when the
+    // document budget is tight, so a per-message cap would only lose them.
+    case "userMessage":
       return { seq: 0, kind: "user", body: renderInput(item.content), nested };
-    }
     case "agentMessage":
       return { seq: 0, kind: "assistant", body: clip(item.text ?? "", CAPS.assistantMessage), nested };
     case "reasoning": {
@@ -211,11 +211,13 @@ export function projectEvents(rows: EventRowLike[]): ProjectedTranscript {
     const record = items.get(id);
     if (!record) continue;
     const entry = renderItem(record.item);
-    if (entry && !(entry.kind === "user" && !entry.nested && inputs.isEcho(record.seq, entry.body))) {
-      entries.push({ ...entry, seq: record.seq });
-    }
+    if (!entry) continue;
+    // Drop a provider echo of an input already rebuilt from bb's request events.
+    const echo = record.item.type === "userMessage" && !entry.nested &&
+      inputs.isEcho(record.seq, renderInput(record.item.content));
+    if (!echo) entries.push({ ...entry, seq: record.seq });
   }
-  entries.push(...notes, ...inputs.entries);
+  entries.push(...notes, ...inputs.entries());
   entries.sort((a, b) => a.seq - b.seq);
   return { entries, providerThreadId, turns };
 }
@@ -253,31 +255,46 @@ export async function findNativeSessionPath(
   if (!providerThreadId || !workspacePath) return null;
   const home = deriveHomeDir(workspacePath);
   if (!home) return null;
+  // The listing is a recursive fuzzy search, so it also returns files that
+  // merely sit under a directory named for the session (Claude Code keeps
+  // subagent transcripts in <session-id>/subagents/). Match the exact name.
+  const target = nativeSessionTarget(providerId, home, workspacePath, providerThreadId);
+  if (!target) return null;
   try {
-    if (providerId === "claude-code") {
-      const dir = `${home}/.claude/projects/${claudeProjectSlug(workspacePath)}`;
-      const listing = await bb.sdk.files.list({ hostId, path: dir, query: providerThreadId, limit: 5 });
-      const hit = pickJsonl(listing, providerThreadId);
-      return hit ? `${dir}/${hit}` : null;
-    }
-    if (providerId === "codex") {
-      const dir = `${home}/.codex/sessions`;
-      const listing = await bb.sdk.files.list({ hostId, path: dir, query: providerThreadId, limit: 5 });
-      const hit = pickJsonl(listing, providerThreadId);
-      return hit ? `${dir}/${hit}` : null;
-    }
+    const listing = await bb.sdk.files.list({ hostId, path: target.dir, query: target.query, limit: 100 });
+    const hit = listing.files.find((file) => target.matches(file.path));
+    return hit ? `${target.dir}/${hit.path}` : null;
   } catch {
     return null;
   }
-  return null;
 }
 
-function pickJsonl(listing: unknown, sessionId: string): string | null {
-  // deno-lint-ignore no-explicit-any
-  const files: any[] = Array.isArray(listing) ? listing : ((listing as any)?.files ?? (listing as any)?.entries ?? []);
-  for (const file of files) {
-    const path: string | undefined = typeof file === "string" ? file : file?.path ?? file?.relativePath;
-    if (path && path.includes(sessionId) && path.endsWith(".jsonl")) return path;
+function nativeSessionTarget(
+  providerId: string,
+  home: string,
+  workspacePath: string,
+  sessionId: string,
+): { dir: string; query: string; matches: (relativePath: string) => boolean } | null {
+  if (providerId === "claude-code") {
+    // <projects>/<cwd-slug>/<session-id>.jsonl, directly in the project dir.
+    // Query the full file name: with the bare id, a session with 100 or more
+    // subagent transcripts pushes the main file out of the listing.
+    return {
+      dir: `${home}/.claude/projects/${claudeProjectSlug(workspacePath)}`,
+      query: `${sessionId}.jsonl`,
+      matches: (relativePath) => relativePath === `${sessionId}.jsonl`,
+    };
+  }
+  if (providerId === "codex") {
+    // <sessions>/YYYY/MM/DD/rollout-<timestamp>-<session-id>.jsonl
+    return {
+      dir: `${home}/.codex/sessions`,
+      query: sessionId,
+      matches: (relativePath) => {
+        const base = relativePath.slice(relativePath.lastIndexOf("/") + 1);
+        return base.startsWith("rollout-") && base.endsWith(`-${sessionId}.jsonl`);
+      },
+    };
   }
   return null;
 }
@@ -341,22 +358,41 @@ export async function captureThread(
   const rows: EventRowLike[] = [];
   let afterSeq: string | undefined;
   const untilSeq = options?.untilSeq ?? null;
+  // A partial capture anchored at a user message ends at that message's request
+  // event; bb accepts or rejects it a few events later. Keep reading past the
+  // cutoff for those verdicts only, so the input is not shown as unconfirmed.
+  const awaitingVerdict = new Set<string>();
   for (;;) {
     const page = (await bb.sdk.threads.events.list({
       threadId,
       afterSeq,
       limit: String(EVENT_PAGE_SIZE),
     })) as unknown as EventRowLike[];
-    const scoped = untilSeq != null ? page.filter((row) => row.seq <= untilSeq) : page;
-    rows.push(...scoped);
-    if (page.length < EVENT_PAGE_SIZE) break;
-    // A page that reached past the cutoff means nothing relevant comes after.
-    if (untilSeq != null && scoped.length < page.length) break;
-    const nextSeq = page[page.length - 1]!.seq;
-    if (!Number.isSafeInteger(nextSeq) || nextSeq <= Number(afterSeq ?? 0)) {
+    for (const row of page) {
+      const verdictFor = row.type === "turn/input/accepted" ? row.data?.clientRequestId
+        : row.type === "client/turn/rejected" ? row.data?.requestId : undefined;
+      if (untilSeq == null || row.seq <= untilSeq) {
+        rows.push(row);
+        if (untilSeq == null) continue;
+        if (row.type === "client/turn/requested" && typeof row.data?.requestId === "string") {
+          awaitingVerdict.add(row.data.requestId);
+        }
+        awaitingVerdict.delete(verdictFor);
+      } else if (awaitingVerdict.delete(verdictFor)) {
+        rows.push(row);
+      }
+    }
+    // Stop only on an empty page: the server may cap pages below the requested
+    // limit, so a short page does not prove the stream is exhausted.
+    if (page.length === 0) break;
+    // Past the cutoff, only verdicts for in-scope requests are still relevant.
+    if (untilSeq != null && page[page.length - 1]!.seq > untilSeq && awaitingVerdict.size === 0) break;
+    const lastSeq = page[page.length - 1]!.seq;
+    // A cursor that does not advance would page forever.
+    if (!Number.isSafeInteger(lastSeq) || (afterSeq !== undefined && lastSeq <= Number(afterSeq))) {
       throw new Error("Thread event pagination did not advance; refusing an incomplete capture.");
     }
-    afterSeq = String(nextSeq);
+    afterSeq = String(lastSeq);
   }
 
   const { entries, providerThreadId, turns } = projectEvents(rows);

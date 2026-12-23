@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react';
-import {useRpc} from '@bb/plugin-sdk/app';
+import {useRpc} from '@get-bb/plugin-sdk/app';
 import type {rpcContract} from './server';
 import {Button} from './components/ui/button';
 import {Label} from './components/ui/label';

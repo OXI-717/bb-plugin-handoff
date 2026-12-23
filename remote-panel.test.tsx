@@ -3,7 +3,7 @@ import {it,expect,vi} from 'vitest';
 import {act} from 'react';
 import {createRoot} from 'react-dom/client';
 const {rpc}=vi.hoisted(()=>({rpc:{call:vi.fn()}}));
-vi.mock('@bb/plugin-sdk/app',()=>({useRpc:()=>rpc}));
+vi.mock('@get-bb/plugin-sdk/app',()=>({useRpc:()=>rpc}));
 import {RemoteHandoffPanel} from './remote-panel';
 
 it('keeps a preparation failure visible after destination selection and allows retry without starting',async()=>{
