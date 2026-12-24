@@ -1,7 +1,9 @@
 // Session capture: page a thread's event log and project it into a
 // provider-independent transcript, plus locate the provider's native session
 // file (Claude Code / Codex) for raw-fidelity reference.
-import type { BbPluginApi } from "@bb/plugin-sdk";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { readFromBb } from "./bb-read";
+import { projectInputs, renderInput } from "./capture-inputs";
 
 export const CAPS = {
   reasoning: 2_000,
@@ -10,7 +12,6 @@ export const CAPS = {
   toolResult: 2_500,
   webResult: 1_500,
   diff: 3_000,
-  userMessage: 20_000,
   assistantMessage: 20_000,
   totalDocBytes: 4_000_000,
 } as const;
@@ -67,17 +68,10 @@ function stringifyUnknown(value: unknown, max: number): string {
 function renderItem(item: any): TranscriptEntry | null {
   const nested = Boolean(item.parentToolCallId);
   switch (item.type) {
-    case "userMessage": {
-      const parts: string[] = [];
-      for (const part of item.content ?? []) {
-        if (part.type === "text") parts.push(part.text);
-        else if (part.type === "image") parts.push(`[attached image: ${part.url}]`);
-        else if (part.type === "localImage" || part.type === "localFile") {
-          parts.push(`[attached file: ${part.path}]`);
-        }
-      }
-      return { seq: 0, kind: "user", body: clip(parts.join("\n\n"), CAPS.userMessage), nested };
-    }
+    // User requirements travel verbatim: fitTranscript keeps them first when the
+    // document budget is tight, so a per-message cap would only lose them.
+    case "userMessage":
+      return { seq: 0, kind: "user", body: renderInput(item.content), nested };
     case "agentMessage":
       return { seq: 0, kind: "assistant", body: clip(item.text ?? "", CAPS.assistantMessage), nested };
     case "reasoning": {
@@ -150,7 +144,9 @@ function renderItem(item: any): TranscriptEntry | null {
       };
     }
     default:
-      return null;
+      // Keep unfamiliar records visible; the unabridged archive preserves all fields.
+      return { seq: 0, kind: "note", title: String(item.type),
+        body: `[${String(item.type)}]\n${stringifyUnknown(item, CAPS.toolResult)}`, nested };
   }
 }
 
@@ -162,6 +158,7 @@ function firstLine(text: string): string {
 /** Project raw thread events into an ordered transcript. Pure. */
 export function projectEvents(rows: EventRowLike[]): ProjectedTranscript {
   const sorted = [...rows].sort((a, b) => a.seq - b.seq);
+  const inputs = projectInputs(sorted);
   const itemOrder: string[] = [];
   // deno-lint-ignore no-explicit-any
   const items = new Map<string, { seq: number; item: any }>();
@@ -180,11 +177,13 @@ export function projectEvents(rows: EventRowLike[]): ProjectedTranscript {
         if (!data.parentToolCallId) turns += 1;
         break;
       case "item/started":
-      case "item/completed": {
+      case "item/completed":
+      case "item/backgroundTask/completed":
+      case "item/delegation/completed": {
         const item = data.item;
         if (!item?.id) break;
         const existing = items.get(item.id);
-        if (existing) existing.item = item;
+        if (existing) existing.item = { ...existing.item, ...item };
         else {
           items.set(item.id, { seq: row.seq, item });
           itemOrder.push(item.id);
@@ -213,9 +212,13 @@ export function projectEvents(rows: EventRowLike[]): ProjectedTranscript {
     const record = items.get(id);
     if (!record) continue;
     const entry = renderItem(record.item);
-    if (entry) entries.push({ ...entry, seq: record.seq });
+    if (!entry) continue;
+    // Drop a provider echo of an input already rebuilt from bb's request events.
+    const echo = record.item.type === "userMessage" && !entry.nested &&
+      inputs.isEcho(record.seq, renderInput(record.item.content));
+    if (!echo) entries.push({ ...entry, seq: record.seq });
   }
-  entries.push(...notes);
+  entries.push(...notes, ...inputs.entries());
   entries.sort((a, b) => a.seq - b.seq);
   return { entries, providerThreadId, turns };
 }
@@ -248,36 +251,53 @@ export interface NativeSessionQuery {
 export async function findNativeSessionPath(
   bb: BbPluginApi,
   query: NativeSessionQuery,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   const { providerId, providerThreadId, hostId, workspacePath } = query;
   if (!providerThreadId || !workspacePath) return null;
   const home = deriveHomeDir(workspacePath);
   if (!home) return null;
+  // The listing is a recursive fuzzy search, so it also returns files that
+  // merely sit under a directory named for the session (Claude Code keeps
+  // subagent transcripts in <session-id>/subagents/). Match the exact name.
+  const target = nativeSessionTarget(providerId, home, workspacePath, providerThreadId);
+  if (!target) return null;
   try {
-    if (providerId === "claude-code") {
-      const dir = `${home}/.claude/projects/${claudeProjectSlug(workspacePath)}`;
-      const listing = await bb.sdk.files.list({ hostId, path: dir, query: providerThreadId, limit: 5 });
-      const hit = pickJsonl(listing, providerThreadId);
-      return hit ? `${dir}/${hit}` : null;
-    }
-    if (providerId === "codex") {
-      const dir = `${home}/.codex/sessions`;
-      const listing = await bb.sdk.files.list({ hostId, path: dir, query: providerThreadId, limit: 5 });
-      const hit = pickJsonl(listing, providerThreadId);
-      return hit ? `${dir}/${hit}` : null;
-    }
+    const listing = await readFromBb("the provider's session files", (stop) =>
+      bb.sdk.files.list({ hostId, path: target.dir, query: target.query, limit: 100, signal: stop }), { signal });
+    const hit = listing.files.find((file) => target.matches(file.path));
+    return hit ? `${target.dir}/${hit.path}` : null;
   } catch {
     return null;
   }
-  return null;
 }
 
-function pickJsonl(listing: unknown, sessionId: string): string | null {
-  // deno-lint-ignore no-explicit-any
-  const files: any[] = Array.isArray(listing) ? listing : ((listing as any)?.files ?? (listing as any)?.entries ?? []);
-  for (const file of files) {
-    const path: string | undefined = typeof file === "string" ? file : file?.path ?? file?.relativePath;
-    if (path && path.includes(sessionId) && path.endsWith(".jsonl")) return path;
+function nativeSessionTarget(
+  providerId: string,
+  home: string,
+  workspacePath: string,
+  sessionId: string,
+): { dir: string; query: string; matches: (relativePath: string) => boolean } | null {
+  if (providerId === "claude-code") {
+    // <projects>/<cwd-slug>/<session-id>.jsonl, directly in the project dir.
+    // Query the full file name: with the bare id, a session with 100 or more
+    // subagent transcripts pushes the main file out of the listing.
+    return {
+      dir: `${home}/.claude/projects/${claudeProjectSlug(workspacePath)}`,
+      query: `${sessionId}.jsonl`,
+      matches: (relativePath) => relativePath === `${sessionId}.jsonl`,
+    };
+  }
+  if (providerId === "codex") {
+    // <sessions>/YYYY/MM/DD/rollout-<timestamp>-<session-id>.jsonl
+    return {
+      dir: `${home}/.codex/sessions`,
+      query: sessionId,
+      matches: (relativePath) => {
+        const base = relativePath.slice(relativePath.lastIndexOf("/") + 1);
+        return base.startsWith("rollout-") && base.endsWith(`-${sessionId}.jsonl`);
+      },
+    };
   }
   return null;
 }
@@ -285,6 +305,8 @@ function pickJsonl(listing: unknown, sessionId: string): string | null {
 // --- Full capture ------------------------------------------------------------
 
 export interface CapturedSession {
+  /** Full available BB events within the capture boundary, never rendered or clipped. */
+  rawEvents?: EventRowLike[];
   threadId: string;
   title: string;
   providerId: string;
@@ -309,73 +331,104 @@ export interface CaptureOptions {
    * one chat message (`ThreadChatMessageReference.sourceSeqEnd`).
    */
   untilSeq?: number;
+  /** Stops the capture. A handoff passes none: once started, it reads to the end. */
+  signal?: AbortSignal;
 }
 
-const EVENT_PAGE_SIZE = 1000;
+// BB rejects event pages larger than 100; page through the complete history.
+const EVENT_PAGE_SIZE = 100;
+
+/** The source thread, and the environment it runs in while bb still has one. */
+export async function readThread(bb: BbPluginApi, threadId: string, signal?: AbortSignal) {
+  // deno-lint-ignore no-explicit-any
+  const thread = (await readFromBb("the source thread", (stop) =>
+    bb.sdk.threads.get({ threadId, signal: stop }), { signal })) as any;
+  const environmentId: string | null = thread.environmentId ?? null;
+  if (environmentId === null) return { thread, environmentId, environment: null };
+  try {
+    const environment = await readFromBb("the source thread's workspace", (stop) =>
+      bb.sdk.environments.get({ environmentId, signal: stop }), { signal });
+    return { thread, environmentId, environment };
+  } catch (error) {
+    // Only bb can say that the workspace is gone, and then the events stand on
+    // their own. Any other failure must surface: a handoff that lost track of the
+    // source machine could start on the wrong one, or leave uncommitted work behind.
+    if ((error as { status?: unknown } | null)?.status !== 404) throw error;
+    return { thread, environmentId, environment: null };
+  }
+}
 
 export async function captureThread(
   bb: BbPluginApi,
   threadId: string,
   options?: CaptureOptions,
 ): Promise<CapturedSession> {
-  // deno-lint-ignore no-explicit-any
-  const thread = (await bb.sdk.threads.get({ threadId })) as any;
-  const environmentId: string | null = thread.environmentId ?? null;
-  let workspacePath: string | null = null;
-  let branchName: string | null = null;
-  let hostId: string | undefined;
-  if (environmentId) {
-    try {
-      const environment = await bb.sdk.environments.get({ environmentId });
-      workspacePath = environment.path;
-      branchName = environment.branchName;
-      hostId = environment.hostId;
-    } catch {
-      // Environment may be destroyed; capture still works from events.
-    }
-  }
+  const signal = options?.signal;
+  const { thread, environmentId, environment } = await readThread(bb, threadId, signal);
+  const workspacePath = environment?.path ?? null;
+  const branchName = environment?.branchName ?? null;
+  const hostId = environment?.hostId;
 
+  const listEvents = async (query: { afterSeq?: string; limit: string; order?: "desc" }) =>
+    (await readFromBb("the session's history", (stop) =>
+      bb.sdk.threads.events.list({ threadId, ...query, signal: stop }), { signal })) as unknown as EventRowLike[];
+
+  // The capture ends at the newest event there is now. A source that is still
+  // working adds events while they are being read, so reading until nothing is
+  // left would follow it for as long as it keeps going.
+  const newestSeq = (await listEvents({ order: "desc", limit: "1" }))[0]?.seq ?? 0;
   const rows: EventRowLike[] = [];
-  let afterSeq: string | undefined;
+  let readSeq = 0;
   const untilSeq = options?.untilSeq ?? null;
-  for (;;) {
-    const page = (await bb.sdk.threads.events.list({
-      threadId,
-      afterSeq,
-      limit: String(EVENT_PAGE_SIZE),
-    })) as unknown as EventRowLike[];
-    const scoped = untilSeq != null ? page.filter((row) => row.seq <= untilSeq) : page;
-    rows.push(...scoped);
-    if (page.length < EVENT_PAGE_SIZE) break;
-    // A page that reached past the cutoff means nothing relevant comes after.
-    if (untilSeq != null && scoped.length < page.length) break;
-    afterSeq = String(page[page.length - 1]!.seq);
+  // A partial capture anchored at a user message ends at that message's request
+  // event; bb accepts or rejects it a few events later. Keep reading past the
+  // cutoff for those verdicts only, so the input is not shown as unconfirmed.
+  const awaitingVerdict = new Set<string>();
+  while (readSeq < newestSeq) {
+    const page = await listEvents({ afterSeq: String(readSeq), limit: String(EVENT_PAGE_SIZE) });
+    // The server may cap pages below the requested limit, so a short page does
+    // not prove the stream is exhausted. An empty one does.
+    if (page.length === 0) break;
+    for (const row of page) {
+      const verdictFor = row.type === "turn/input/accepted" ? row.data?.clientRequestId
+        : row.type === "client/turn/rejected" ? row.data?.requestId : undefined;
+      if (untilSeq == null || row.seq <= untilSeq) {
+        rows.push(row);
+        if (untilSeq == null) continue;
+        if (row.type === "client/turn/requested" && typeof row.data?.requestId === "string") {
+          awaitingVerdict.add(row.data.requestId);
+        }
+        awaitingVerdict.delete(verdictFor);
+      } else if (awaitingVerdict.delete(verdictFor)) {
+        rows.push(row);
+      }
+    }
+    const lastSeq = page[page.length - 1]!.seq;
+    // A cursor that does not advance would page forever.
+    if (!Number.isSafeInteger(lastSeq) || lastSeq <= readSeq) {
+      throw new Error("Thread event pagination did not advance; refusing an incomplete capture.");
+    }
+    readSeq = lastSeq;
+    // Past the cutoff, only verdicts for in-scope requests are still relevant.
+    if (untilSeq != null && readSeq >= untilSeq && awaitingVerdict.size === 0) break;
   }
 
   const { entries, providerThreadId, turns } = projectEvents(rows);
 
-  let latestOutput: string | null = null;
-  if (untilSeq != null) {
-    // The thread-level output belongs to the full session; for a partial
-    // capture the latest in-scope assistant message is the honest "latest".
-    latestOutput = [...entries].reverse().find((entry) => entry.kind === "assistant")?.body ?? null;
-  } else {
-    try {
-      latestOutput = (await bb.sdk.threads.output({ threadId })).output;
-    } catch {
-      // No output yet — fine.
-    }
-  }
+  // Never mix a newer thread-level output into an earlier event snapshot.
+  const latestOutput = [...entries].reverse()
+    .find((entry) => entry.kind === "assistant" && !entry.nested)?.body ?? null;
 
   const providerId: string = thread.providerId ?? "unknown";
-  const nativeSessionPath = await findNativeSessionPath(bb, {
+  const nativeSessionPath = untilSeq != null ? null : await findNativeSessionPath(bb, {
     providerId,
     providerThreadId,
     hostId,
     workspacePath,
-  });
+  }, signal);
 
   return {
+    rawEvents: rows,
     threadId,
     title: thread.title ?? thread.titleFallback ?? threadId,
     providerId,

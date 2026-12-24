@@ -1,6 +1,6 @@
 // `bb handoff adopt …` — the CLI surface of the adopt direction: continue an
 // external agent session (Claude Code, Codex, Gemini CLI) as a bb thread.
-import type { BbPluginApi } from "@bb/plugin-sdk";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { deriveHomeDir } from "../capture";
 import { REASONING_LEVELS, type ReasoningLevel } from "../handoff";
 import {
@@ -61,7 +61,7 @@ function formatAge(ms: number): string {
 
 export const ADOPT_HELP = `bb handoff adopt — continue an external agent session as a bb thread
 
-Supports Claude Code, Codex, Gemini CLI, and OpenCode sessions.
+Supports Claude Code, Codex, Gemini CLI, OpenCode, and Pi sessions.
 
 Usage:
   bb handoff adopt <session-id | resume command>
@@ -72,8 +72,8 @@ Usage:
   bb handoff adopt --machine <host> --cwd <path>
       Adopt a session that lives on another enrolled machine; the thread runs
       on that machine in the session's directory. With --cwd and no id, the
-      newest session for that directory over there is adopted. All four agents
-      are supported: Claude Code and Codex are found by id alone, Gemini and
+      newest session for that directory over there is adopted. All five agents
+      are supported: Claude Code, Codex and Pi are found by id alone, Gemini and
       OpenCode need --cwd (or an exact id) since their ids are not in a path.
       --home overrides the remote home directory when it can't be derived.
 
@@ -86,7 +86,7 @@ Usage:
       Create a bb thread that continues a session. Defaults to the newest
       session for the directory across all agents. Options:
         --cwd <path>             Session working directory (default: invoking cwd)
-        --agent <name>           Only consider one agent: claude | codex | gemini | opencode
+        --agent <name>           Only consider one agent: claude | codex | gemini | opencode | pi
         --project <id>           Target bb project (default: match cwd, else create)
         --title <title>          Thread title
         --thread-provider <id>   bb provider for the new thread (default: same
@@ -111,9 +111,9 @@ export const adoptCommandSpecs = [
   {
     name: "adopt",
     summary:
-      "Adopt a session that ran outside bb (Claude Code, Codex, Gemini CLI, OpenCode) — on this machine or any enrolled one — as a bb thread; `adopt list` shows what is adoptable",
+      "Adopt a session that ran outside bb (Claude Code, Codex, Gemini CLI, OpenCode, Pi) — on this machine or any enrolled one — as a bb thread; `adopt list` shows what is adoptable",
     usage:
-      "bb handoff adopt [<session-id | resume command>] [--cwd <path>] [--agent claude|codex|gemini|opencode] [--machine <host>] [--home <path>] [--effort <level>] [--force] [--dry-run] [--json]  |  bb handoff adopt list [--machine <host>] [--cwd <path>] [--limit <n>]",
+      "bb handoff adopt [<session-id | resume command>] [--cwd <path>] [--agent claude|codex|gemini|opencode|pi] [--machine <host>] [--home <path>] [--effort <level>] [--force] [--dry-run] [--json]  |  bb handoff adopt list [--machine <host>] [--cwd <path>] [--limit <n>]",
   },
 ];
 
@@ -235,10 +235,11 @@ export async function runAdoptCli(
       if (flags.booleans.has("json")) {
         return { exitCode: 0, stdout: JSON.stringify({ ...listing, sessions }, null, 2) };
       }
+      const remoteNotes = noticeLines(listing.notices);
       if (sessions.length === 0) {
         return {
           exitCode: 0,
-          stdout: `No agent sessions found for ${listing.cwd} on ${listing.machine}${listing.error ? `\n${listing.error}` : ""}`,
+          stdout: `No agent sessions found for ${listing.cwd} on ${listing.machine}${listing.error ? `\n${listing.error}` : ""}${remoteNotes}`,
         };
       }
       const lines = sessions.map((session) => {
@@ -248,17 +249,19 @@ export async function runAdoptCli(
       });
       return {
         exitCode: 0,
-        stdout: `Sessions for ${listing.cwd} on ${listing.machine} (newest first):\n${lines.join("\n")}${listing.error ? `\n\n${listing.error}` : ""}\n\nAdopt one with: bb handoff adopt <session-id> --machine ${machine} --cwd ${listing.cwd}`,
+        stdout: `Sessions for ${listing.cwd} on ${listing.machine} (newest first):\n${lines.join("\n")}${listing.error ? `\n\n${listing.error}` : ""}${remoteNotes}\n\nAdopt one with: bb handoff adopt <session-id> --machine ${machine} --cwd ${listing.cwd}`,
       };
     }
-    const collected = await collectSessions(cwd!, flags.values.get("agent"));
+    const notices: string[] = [];
+    const collected = await collectSessions(cwd!, flags.values.get("agent"), notices);
     if ("error" in collected) return { exitCode: 1, stderr: collected.error };
     const sessions = collected.slice(0, take);
     if (flags.booleans.has("json")) {
-      return { exitCode: 0, stdout: JSON.stringify({ cwd, sessions }, null, 2) };
+      return { exitCode: 0, stdout: JSON.stringify({ cwd, sessions, ...(notices.length ? { notices } : {}) }, null, 2) };
     }
+    const notes = noticeLines(notices);
     if (sessions.length === 0) {
-      return { exitCode: 0, stdout: `No agent sessions found for ${cwd}` };
+      return { exitCode: 0, stdout: `No agent sessions found for ${cwd}${notes}` };
     }
     const lines = sessions.map((session) => {
       const age = formatAge(Date.now() - session.modifiedAtMs);
@@ -267,7 +270,7 @@ export async function runAdoptCli(
     });
     return {
       exitCode: 0,
-      stdout: `Sessions for ${cwd} (newest first):\n${lines.join("\n")}\n\nAdopt one with: bb handoff adopt <session-id>`,
+      stdout: `Sessions for ${cwd} (newest first):\n${lines.join("\n")}${notes}\n\nAdopt one with: bb handoff adopt <session-id>`,
     };
   }
 
@@ -367,4 +370,9 @@ export async function runAdoptCli(
     exitCode: 0,
     stdout: `Adopted ${plan.agentLabel} session ${plan.sessionId} → thread ${outcome.threadId}\n  project:  ${plan.projectName}${plan.createdProject ? " (newly created for this directory)" : ""}\n  provider: ${plan.providerId}${plan.providerNote}\n  title:    ${plan.title}${warning}\nOpen it: bb thread open ${outcome.threadId}`,
   };
+}
+
+/** Stores a listing left out, one line each, under the list. */
+function noticeLines(notices: string[] | undefined): string {
+  return notices?.length ? `\n\n${notices.join("\n")}` : "";
 }

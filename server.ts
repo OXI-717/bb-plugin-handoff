@@ -5,12 +5,18 @@
 // installed provider (Codex, Claude Code, Cursor, …) seeded with it.
 // In ("adopt", see adopt/): take a session that ran OUTSIDE bb — Claude Code,
 // Codex, or Gemini CLI — and continue it as a bb thread.
-import { defineRpcContract, type BbPluginApi } from "@bb/plugin-sdk";
+import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { adoptCommandSpecs, runAdoptCli } from "./adopt/cli";
 import { adoptRpcShape, createAdoptRpcHandlers } from "./adopt/rpc";
-import { captureThread } from "./capture";
+import { readFromBb, withinBudget } from "./bb-read";
+import { captureThread, readThread } from "./capture";
+import { createRemoteHandlers, remoteRpcShape } from "./remote-handoff";
+import { buildEventArchive, fidelitySummary } from "./archive";
+import { knownModelOptions } from "./lib/model-options";
+import { providerIconTint } from "./lib/provider-icon";
 import {
+  blockBriefing,
   listHandoffs,
   REASONING_LEVELS,
   renderHandoff,
@@ -33,6 +39,17 @@ import {
 } from "./machines";
 
 const workspaceModeSchema = z.enum(["reuse", "checkout", "worktree", "personal"]);
+
+/**
+ * How long opening the panel may read a session to show its size. Reading takes
+ * one request per 100 events, 20 to 90 ms each on an idle server, so this covers
+ * sessions of tens of thousands of events. The longest ones took minutes, on
+ * every opening, only to print three numbers.
+ */
+const PREPARE_BUDGET_MS = 15_000;
+
+/** How long a preview may take. A handoff or an export has no such limit. */
+const PREVIEW_BUDGET_MS = 60_000;
 
 /**
  * What `--briefing` actually got. Only the outcomes worth acting on: silence
@@ -58,14 +75,14 @@ const upToSeqField = z.number().int().positive().optional();
 
 export const rpcContract = defineRpcContract({
   ...adoptRpcShape,
+  ...remoteRpcShape,
   prepareHandoff: {
     input: z.object({ threadId: z.string(), upToSeq: upToSeqField }).strict(),
     output: z.object({
       title: z.string(),
       providerId: z.string(),
-      turns: z.number(),
-      entries: z.number(),
-      docBytes: z.number(),
+      /** Null when the session is too long to measure while the panel waits. */
+      size: z.object({ turns: z.number(), entries: z.number(), docBytes: z.number() }).nullable(),
       nativeSessionPath: z.string().nullable(),
       workspacePath: z.string().nullable(),
       branchName: z.string().nullable(),
@@ -81,14 +98,17 @@ export const rpcContract = defineRpcContract({
     /** machineId re-scopes provider discovery to the machine being targeted. */
     input: z.object({ threadId: z.string(), machineId: z.string().optional() }).strict(),
     output: z.object({
+      /** Null when the machine did not answer in time, which is not "no agents". */
       providers: z.array(
         z.object({
           id: z.string(),
           displayName: z.string(),
           available: z.boolean(),
           logoUrl: z.string().nullable(),
+          /** bb's brand color for the mark, per color scheme; null draws it in the text color. */
+          iconTint: z.object({ light: z.string(), dark: z.string() }).nullable(),
         }),
-      ),
+      ).nullable(),
       machines: z.array(
         z.object({
           id: z.string(),
@@ -121,7 +141,8 @@ export const rpcContract = defineRpcContract({
           displayName: z.string(),
           /** The model the provider picks when the handoff names none. */
           isDefault: z.boolean(),
-          defaultReasoningEffort: reasoningLevelSchema,
+          /** null when the provider's default is a level this plugin does not know yet. */
+          defaultReasoningEffort: reasoningLevelSchema.nullable(),
           supportedReasoningEfforts: z.array(
             z.object({ reasoningEffort: reasoningLevelSchema, description: z.string() }),
           ),
@@ -180,27 +201,15 @@ export const rpcContract = defineRpcContract({
   },
 });
 
-async function environmentIdOfThread(bb: BbPluginApi, threadId: string): Promise<string | null> {
-  // deno-lint-ignore no-explicit-any
-  const thread = (await bb.sdk.threads.get({ threadId })) as any;
-  return thread.environmentId ?? null;
-}
-
-/** The machine a thread runs on, and the project it belongs to. */
-async function threadLocation(
+async function environmentIdOfThread(
   bb: BbPluginApi,
   threadId: string,
-): Promise<{ projectId: string | null; hostId: string | null }> {
+  signal?: AbortSignal,
+): Promise<string | null> {
   // deno-lint-ignore no-explicit-any
-  const thread = (await bb.sdk.threads.get({ threadId })) as any;
-  const projectId: string | null = thread.projectId ?? null;
-  if (!thread.environmentId) return { projectId, hostId: null };
-  try {
-    const environment = await bb.sdk.environments.get({ environmentId: thread.environmentId });
-    return { projectId, hostId: environment.hostId ?? null };
-  } catch {
-    return { projectId, hostId: null };
-  }
+  const thread = (await readFromBb("the source thread", (stop) =>
+    bb.sdk.threads.get({ threadId, signal: stop }), { signal })) as any;
+  return thread.environmentId ?? null;
 }
 
 export default async function plugin(bb: BbPluginApi) {
@@ -218,65 +227,73 @@ export default async function plugin(bb: BbPluginApi) {
       bb.log.warn(`verification settle failed: ${error instanceof Error ? error.message : error}`);
     });
   });
+  // A source agent that stops for an approval or a question cannot finish its
+  // briefing turn without the user, so the handoff stops waiting right away.
+  bb.events.on("interaction.pending", ({ thread }) => {
+    blockBriefing(thread.id);
+  });
 
   bb.rpc.register(rpcContract, {
     ...createAdoptRpcHandlers(bb),
-    async prepareHandoff({ threadId, upToSeq }) {
-      const captured = await captureThread(bb, threadId, { untilSeq: upToSeq });
-      const doc = renderHandoff(captured, new Date());
+    ...createRemoteHandlers(bb),
+    async prepareHandoff({ threadId, upToSeq }, { experimental_signal: signal }) {
+      const { thread, environmentId, environment } = await readThread(bb, threadId, signal);
+      // Everything above is what the panel needs to start a handoff. The size is
+      // only shown, so a session too long to measure goes without it.
+      const captured = await withinBudget(PREPARE_BUDGET_MS, signal, (stop) =>
+        captureThread(bb, threadId, { untilSeq: upToSeq, signal: stop }));
       // Same signals requestBriefing checks, so the panel's warning and the
       // actual skip decision cannot drift apart.
-      let sourceState: "idle" | "busy" | "blocked" = "idle";
-      try {
-        // deno-lint-ignore no-explicit-any
-        const thread = (await bb.sdk.threads.get({ threadId })) as any;
-        if (thread.hasPendingInteraction) sourceState = "blocked";
-        else if (thread.status !== "idle") sourceState = "busy";
-      } catch {
-        // Unknown state reads as idle — the briefing itself re-checks anyway.
-      }
+      const sourceState: "idle" | "busy" | "blocked" =
+        thread.hasPendingInteraction ? "blocked" : thread.status === "idle" ? "idle" : "busy";
       return {
-        title: captured.title,
-        providerId: captured.providerId,
-        turns: captured.turns,
-        entries: captured.entries.length,
-        docBytes: new TextEncoder().encode(doc).byteLength,
-        nativeSessionPath: captured.nativeSessionPath,
-        workspacePath: captured.workspacePath,
-        branchName: captured.branchName,
-        hasEnvironment: captured.environmentId != null,
+        title: thread.title ?? thread.titleFallback ?? threadId,
+        providerId: thread.providerId ?? "unknown",
+        size: captured && {
+          turns: captured.turns,
+          entries: captured.entries.length,
+          docBytes: new TextEncoder().encode(renderHandoff(captured, new Date())).byteLength,
+        },
+        nativeSessionPath: captured?.nativeSessionPath ?? null,
+        workspacePath: environment?.path ?? null,
+        branchName: environment?.branchName ?? null,
+        hasEnvironment: environmentId !== null,
         sourceState,
       };
     },
-    async listTargets({ threadId, machineId }) {
-      const [{ projectId, hostId }, machines] = await Promise.all([
-        threadLocation(bb, threadId),
-        listMachines(bb).catch(() => []),
+    async listTargets({ threadId, machineId }, { experimental_signal: signal }) {
+      const [{ thread, environmentId, environment }, machines] = await Promise.all([
+        readThread(bb, threadId, signal),
+        // Only fatal when a machine was named: the agents listed below would be
+        // this machine's, shown as if they were on the other one.
+        listMachines(bb, signal).catch((error: unknown) => {
+          if (machineId) throw error;
+          return [];
+        }),
       ]);
+      const hostId = environment?.hostId ?? null;
       const target = machineId ? matchMachine(machines, machineId) : null;
       // Providers are discovered per machine: the target's CLIs decide what
-      // this handoff can actually land on, not the source's.
-      const environmentId = target ? null : await environmentIdOfThread(bb, threadId);
-      // Discovering a target machine's provider CLIs is a round trip to that
-      // machine. Unbounded, one sleeping laptop held this handler — and bb's
-      // event loop with it — for seconds; an empty list just means "we could
-      // not ask", which the picker already renders as nothing available.
+      // this handoff can actually land on, not the source's. That is a round trip
+      // to the machine, which a sleeping laptop never answers, so it is bounded.
       const providers = await listProvidersBounded(
         bb,
         target ? { hostId: target.id } : environmentId ? { environmentId } : undefined,
+        signal,
       );
       // One project fetch for every machine, not one per machine: this is a
       // pure filter over the project's sources once we have them.
-      const sources = projectId === null ? [] : await projectSources(bb, projectId);
+      const sources = thread.projectId ? await projectSources(bb, thread.projectId, signal) : [];
       const checkouts = machines.map((machine) =>
         sourcePathOnHostFrom(sources, machine.id) !== null,
       );
       return {
-        providers: providers.map((provider) => ({
+        providers: providers && providers.map((provider) => ({
           id: provider.id,
           displayName: provider.displayName,
           available: provider.available,
           logoUrl: provider.logoUrl ?? null,
+          iconTint: providerIconTint(provider),
         })),
         machines: machines.map((machine, index) => ({
           id: machine.id,
@@ -288,8 +305,14 @@ export default async function plugin(bb: BbPluginApi) {
         sourceMachineId: hostId,
       };
     },
-    async previewHandoff({ threadId, upToSeq }) {
-      const captured = await captureThread(bb, threadId, { untilSeq: upToSeq });
+    async previewHandoff({ threadId, upToSeq }, { experimental_signal: signal }) {
+      const captured = await withinBudget(PREVIEW_BUDGET_MS, signal, (stop) =>
+        captureThread(bb, threadId, { untilSeq: upToSeq, signal: stop }));
+      if (!captured) {
+        // Nobody is waiting any more; an error would only be logged as a failure.
+        if (signal.aborted) return { doc: "", docBytes: 0, truncated: false };
+        throw new Error("This session is too long to preview. Handing it off still carries all of it.");
+      }
       const doc = renderHandoff(captured, new Date());
       const docBytes = new TextEncoder().encode(doc).byteLength;
       const PREVIEW_CAP = 250_000;
@@ -300,29 +323,19 @@ export default async function plugin(bb: BbPluginApi) {
         truncated,
       };
     },
-    async listModels({ threadId, providerId, machineId }) {
-      const machines = machineId ? await listMachines(bb).catch(() => []) : [];
+    async listModels({ threadId, providerId, machineId }, { experimental_signal: signal }) {
+      const machines = machineId ? await listMachines(bb, signal) : [];
       const target = machineId ? matchMachine(machines, machineId) : null;
-      const environmentId = target ? null : await environmentIdOfThread(bb, threadId);
-      const options = await bb.sdk.providers.models(
-        target
-          ? { hostId: target.id, providerId }
-          : environmentId
-            ? { environmentId, providerId }
-            : { providerId },
-      );
-      return {
-        models: options.models.map((model) => ({
-          model: model.model,
-          displayName: model.displayName,
-          isDefault: model.isDefault,
-          defaultReasoningEffort: model.defaultReasoningEffort,
-          supportedReasoningEfforts: model.supportedReasoningEfforts.map((effort) => ({
-            reasoningEffort: effort.reasoningEffort,
-            description: effort.description,
-          })),
-        })),
-      };
+      const environmentId = target ? null : await environmentIdOfThread(bb, threadId, signal);
+      const options = await readFromBb("the agent's models", (stop) =>
+        bb.sdk.providers.models(
+          target
+            ? { hostId: target.id, providerId, signal: stop }
+            : environmentId
+              ? { environmentId, providerId, signal: stop }
+              : { providerId, signal: stop },
+        ), { signal });
+      return { models: knownModelOptions(options.models) };
     },
     async startHandoff({
       threadId,
@@ -446,7 +459,7 @@ export default async function plugin(bb: BbPluginApi) {
             `${record.verification ? VERIFICATION_MARK[record.verification] : " "} ${new Date(record.at).toISOString()}  ${record.sourceThreadId} (${record.sourceProvider}) → ${record.targetThreadId} (${record.targetProvider}${record.model ? `/${record.model}` : ""}${record.reasoningLevel ? ` @${record.reasoningLevel}` : ""}, ${record.workspace}${record.targetMachine ? ` @ ${record.targetMachine}` : ""})`,
         );
         const legend = handoffs.some((record) => record.verification)
-          ? "\n✓ pickup confirmed · ✗ not confirmed · … first turn still pending"
+          ? "\n✓ first reply received (context comprehension not verified) · ✗ first turn failed/empty · … first turn still pending"
           : "";
         return { exitCode: 0, stdout: `${lines.join("\n")}${legend}\n` };
       }
@@ -469,9 +482,9 @@ export default async function plugin(bb: BbPluginApi) {
           bb,
           target ? { hostId: target.id } : environmentId ? { environmentId } : undefined,
         );
-        if (providers.length === 0 && target) {
+        if (providers === null) {
           return fail(
-            `Could not read the provider CLIs on ${target.name} — it did not answer in time. Is it awake and connected?`,
+            `Could not read the provider CLIs on ${target?.name ?? "this machine"} — it did not answer in time. Is it awake and connected?`,
           );
         }
         if (flags.has("--json")) {
@@ -510,21 +523,24 @@ export default async function plugin(bb: BbPluginApi) {
         const threadId = resolveThreadId(positional[0]);
         if (!threadId) return fail("No thread. Pass a thread id or run with --self inside a bb thread.");
         const captured = await captureThread(bb, threadId, { untilSeq: upToSeq });
-        const doc = renderHandoff(captured, new Date());
+        const archiveParts = buildEventArchive(captured);
+        const doc = renderHandoff(captured, new Date(), null, { archiveParts });
         const out = flags.get("--out") ?? `handoff-${threadId}.md`;
         const absolute = out.startsWith("/") ? out : `${ctx.cwd ?? captured.workspacePath ?? "."}/${out}`;
         // Multi-machine rule: write on the invoking thread's host when known,
         // otherwise the server host — never blindly on run()'s filesystem.
-        let hostId: string | undefined;
-        if (ctx.threadId) {
-          const environmentId = await environmentIdOfThread(bb, ctx.threadId);
-          if (environmentId) hostId = (await bb.sdk.environments.get({ environmentId })).hostId;
+        const hostId = ctx.threadId ? (await readThread(bb, ctx.threadId)).environment?.hostId : undefined;
+        const directory = absolute.slice(0, absolute.lastIndexOf("/"));
+        for (const part of archiveParts) {
+          const saved = await bb.sdk.files.write({ hostId, path: `${directory}/${part.name}`,
+            content: new TextDecoder().decode(part.bytes), createParents: true });
+          if (saved.outcome !== "written") return fail(`Could not write archive ${part.name}: ${saved.outcome}`);
         }
         const written = await bb.sdk.files.write({ hostId, path: absolute, content: doc, createParents: true });
         if (written.outcome !== "written") return fail(`Could not write ${absolute}: ${written.outcome}`);
         return {
           exitCode: 0,
-          stdout: `Wrote ${written.sizeBytes} bytes to ${absolute}\nUse it outside bb, e.g.: codex exec - < ${absolute}\n`,
+          stdout: `Wrote ${written.sizeBytes} bytes to ${absolute}\nWrote ${archiveParts.length} unabridged event archive part(s) alongside it. Keep those files with the document.\n`,
         };
       }
 
@@ -562,26 +578,29 @@ export default async function plugin(bb: BbPluginApi) {
             throw error;
           }
           const doc = renderHandoff(captured, new Date(), null, { transfer: plan });
-          const working =
-            plan.crossMachine && captured.environmentId
-              ? await captureWorkingState(bb, captured.environmentId)
-              : null;
+          let carried = "none (source tree is clean)";
+          if (plan.crossMachine && captured.environmentId) {
+            try {
+              const working = await captureWorkingState(bb, captured.environmentId);
+              if (working === null) carried = "none (the source workspace is not a git repository)";
+              else if (working.dirty) {
+                carried = `${working.files.length} file(s), +${working.insertions}/-${working.deletions}${working.patch ? "" : " — NO PATCH AVAILABLE"}`;
+              }
+            } catch (error) {
+              carried = `unknown, the source's git state could not be read (${error instanceof Error ? error.message : String(error)})`;
+            }
+          }
           const stats = [
             `Source: ${captured.title} (${captured.providerId}, ${threadId})`,
             `Turns: ${captured.turns}, transcript entries: ${captured.entries.length}, events: ${captured.eventCount}`,
             `Handoff document: ${new TextEncoder().encode(doc).byteLength} bytes`,
+            fidelitySummary(captured),
             `Scope: ${captured.untilSeq != null ? `partial — events up to seq ${captured.untilSeq}` : "full thread"}`,
             `Native session file: ${captured.nativeSessionPath ?? "(not found)"}`,
             `Workspace: ${captured.workspacePath ?? "(none)"}`,
             `Target machine: ${plan.hostName ?? "(source machine)"}${plan.crossMachine ? " — cross-machine handoff" : ""}`,
             `Target workspace: ${plan.workspace}${plan.checkoutPath ? ` (${plan.checkoutPath})` : ""}${plan.baseBranch ? ` based on ${plan.baseBranch}` : ""}`,
-            ...(working?.dirty
-              ? [
-                  `Uncommitted work to carry: ${working.files.length} file(s), +${working.insertions}/-${working.deletions}${working.patch ? "" : " — NO PATCH AVAILABLE"}`,
-                ]
-              : plan.crossMachine
-                ? ["Uncommitted work to carry: none (source tree is clean)"]
-                : []),
+            ...(plan.crossMachine ? [`Uncommitted work to carry: ${carried}`] : []),
             ...plan.notes.map((note) => `Note: ${note}`),
           ];
           return { exitCode: 0, stdout: `${stats.join("\n")}\n` };

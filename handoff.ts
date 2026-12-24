@@ -1,8 +1,10 @@
 // Handoff delivery: render the captured session into a markdown handoff
 // document, upload it as a project attachment, and spawn the target-provider
 // thread seeded with it.
-import type { BbPluginApi } from "@bb/plugin-sdk";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { isUnanswered, readFromBb } from "./bb-read";
 import { CAPS, captureThread, type CapturedSession, type TranscriptEntry } from "./capture";
+import { archiveManifest, buildEventArchive, fidelitySummary, type ArchivePart } from "./archive";
 import {
   captureWorkingState,
   deliverPatch,
@@ -61,7 +63,8 @@ export interface HandoffRequest {
 }
 
 /**
- * Whether the receiving thread's first turn confirmed the pickup.
+ * Whether the receiving thread produced a successful first reply (delivery only,
+ * never a claim about context comprehension). "confirmed" is retained for storage compatibility.
  * "pending" until its first idle/failed event (best-effort: pending
  * verifications don't survive a plugin reload and expire after 15 minutes).
  */
@@ -98,12 +101,6 @@ export const HISTORY_LIMIT = 100;
 
 export const BRIEFING_TIMEOUT_MS = 90_000;
 
-/**
- * How often the briefing wait re-checks whether the source agent stopped to
- * ask something. Cheap (one local query) next to the 90s it saves.
- */
-export const BRIEFING_POLL_MS = 2_000;
-
 const BRIEFING_PROMPT = [
   "This session is being handed off to another agent. Before the transfer, write a handoff briefing for your successor. Reply with only the briefing:",
   "",
@@ -116,40 +113,32 @@ const BRIEFING_PROMPT = [
   "Do not do any further work on the task itself.",
 ].join("\n");
 
-/**
- * Handoffs currently waiting for their source thread's briefing turn to
- * finish. server.ts settles these from its thread.idle / thread.failed
- * listeners.
- */
-const briefingWaiters = new Map<string, (text: string | null) => void>();
-
-export function settleBriefing(threadId: string, text: string | null): void {
-  briefingWaiters.get(threadId)?.(text);
-}
-
-/**
- * Whether the source agent is blocked on the user right now — an approval it
- * needs granted, or a question it asked. bb tracks this outside the thread's
- * status: a blocked run has not settled, so the thread sits at `active` and
- * looks exactly like one still working, and `thread.idle` never arrives.
- * Answering is the user's call, so this only ever reports; it never resolves
- * or cancels the interaction.
- */
-async function blockedOnUser(bb: BbPluginApi, threadId: string): Promise<boolean | null> {
-  try {
-    const interactions = await bb.sdk.threads.interactions.list({ threadId });
-    return interactions.some((interaction) => interaction.status === "pending");
-  } catch {
-    // Can't ask. null, not false: the caller stops polling and falls back to
-    // the timeout rather than re-asking a question that is not being answered.
-    return null;
-  }
-}
-
 /** How the wait for the briefing ended. */
 type BriefingWait =
   | { kind: "answered"; text: string | null }
   | { kind: "blocked" };
+
+/**
+ * Handoffs currently waiting for their source thread's briefing turn to
+ * finish. server.ts settles these from its thread.idle / thread.failed /
+ * interaction.pending listeners.
+ */
+const briefingWaiters = new Map<string, (wait: BriefingWait) => void>();
+
+export function settleBriefing(threadId: string, text: string | null): void {
+  briefingWaiters.get(threadId)?.({ kind: "answered", text });
+}
+
+/**
+ * The source agent stopped to ask the user something — an approval it needs
+ * granted, or a question. bb tracks this outside the thread's status: a
+ * blocked run has not settled, so the thread sits at `active` and
+ * `thread.idle` never arrives. Answering is the user's call, so this only
+ * ends the wait; it never resolves or cancels the interaction.
+ */
+export function blockBriefing(threadId: string): void {
+  briefingWaiters.get(threadId)?.({ kind: "blocked" });
+}
 
 /**
  * Send the briefing prompt to the source thread and wait for its answer.
@@ -169,36 +158,20 @@ async function requestBriefing(
 ): Promise<{ text: string | null; outcome: BriefingOutcome }> {
   try {
     // deno-lint-ignore no-explicit-any
-    const thread = (await bb.sdk.threads.get({ threadId })) as any;
+    const thread = (await readFromBb("the source thread", (signal) =>
+      bb.sdk.threads.get({ threadId, signal }))) as any;
     if (thread.status !== "idle") return { text: null, outcome: "skipped-busy" };
     if (thread.hasPendingInteraction) return { text: null, outcome: "skipped-blocked" };
   } catch {
     return { text: null, outcome: "skipped-busy" };
   }
 
-  let done = false;
   let settle!: (value: BriefingWait) => void;
   const waited = new Promise<BriefingWait>((resolve) => {
     settle = resolve;
   });
-  briefingWaiters.set(threadId, (text) => settle({ kind: "answered", text }));
+  briefingWaiters.set(threadId, settle);
   const timer = setTimeout(() => settle({ kind: "answered", text: null }), BRIEFING_TIMEOUT_MS);
-
-  // Self-scheduling rather than an interval: one slow lookup must not stack up
-  // behind itself, and nothing may outlive the wait.
-  let pollTimer: ReturnType<typeof setTimeout> | undefined;
-  const pollForBlock = () => {
-    pollTimer = setTimeout(async () => {
-      if (done) return;
-      const blocked = await blockedOnUser(bb, threadId);
-      if (blocked === null) {
-        bb.log.warn(`briefing: could not read pending interactions for ${threadId}`);
-        return;
-      }
-      if (blocked) settle({ kind: "blocked" });
-      else if (!done) pollForBlock();
-    }, BRIEFING_POLL_MS);
-  };
 
   try {
     await bb.sdk.threads.send({
@@ -206,7 +179,6 @@ async function requestBriefing(
       mode: "auto",
       input: [{ type: "text", text: BRIEFING_PROMPT, mentions: [] }],
     });
-    pollForBlock();
     const result = await waited;
     if (result.kind === "blocked") return { text: null, outcome: "skipped-blocked" };
     return {
@@ -216,9 +188,7 @@ async function requestBriefing(
   } catch {
     return { text: null, outcome: "skipped-unanswered" };
   } finally {
-    done = true;
     clearTimeout(timer);
-    if (pollTimer !== undefined) clearTimeout(pollTimer);
     briefingWaiters.delete(threadId);
   }
 }
@@ -285,11 +255,12 @@ function renderEntry(entry: TranscriptEntry, sourceProvider: string): string {
     case "plan":
       return `**Proposed plan**${nested}\n\n${entry.body}`;
     case "note":
-      return `> ${entry.body}`;
+      return `> ${entry.body.replaceAll("\n", "\n> ")}`;
   }
 }
 
 export interface RenderOptions {
+  archiveParts?: ArchivePart[];
   sameFamily?: boolean;
   /** Where the new thread runs; drives the cross-machine wording. */
   transfer?: TransferPlan | null;
@@ -346,7 +317,7 @@ function renderWorkingState(
       `git apply --3way ${patchPath}`,
       "```",
       "",
-      `Read the patch before applying it, and check \`git status\` afterwards. If it does not apply cleanly your checkout is at a different commit — reconcile before continuing rather than forcing it.${working.patchTruncated ? " NOTE: the patch was truncated to fit, so it is incomplete — treat it as a guide, not the whole change." : ""}`,
+      `Read the patch before applying it, and check \`git status\` afterwards. If it does not apply cleanly your checkout is at a different commit — reconcile before continuing rather than forcing it.${working.patchTruncated ? ` NOTE: the changes did not fit the size limit, so the patch holds only the files that fit whole.${working.patchOmitted.length > 0 ? ` Left out: ${working.patchOmitted.slice(0, 20).join(", ")}${working.patchOmitted.length > 20 ? ` and ${working.patchOmitted.length - 20} more` : ""}. Those changes exist only on the source machine.` : ""}` : ""}`,
       "",
     );
   } else {
@@ -372,8 +343,8 @@ export function renderHandoff(
 
   const steps = [
     briefing?.trim()
-      ? "Read the outgoing agent's briefing and the full transcript below before doing anything else."
-      : "Read the full transcript below before doing anything else.",
+      ? "Read the outgoing agent's briefing, the user messages, and the Context fidelity section before acting. Read the transcript in bounded chunks."
+      : "Read the user messages and the Context fidelity section before acting. Read the transcript in bounded chunks.",
     ...(sameFamily
       ? [
           "The transcript is YOUR OWN conversation history with this user, continued on a new bb thread. Continue seamlessly: do not re-introduce yourself and do not summarize back what you already know.",
@@ -394,7 +365,7 @@ export function renderHandoff(
               : "If you need raw detail the transcript truncated, the native session file above contains the source provider's full session (JSONL).",
           ]
       : []),
-    `The previous agent is still reachable in bb thread \`${captured.threadId}\`. If something essential is unclear, ask it directly: \`bb thread tell ${captured.threadId} "<your question>" --mode queue\`, then \`bb thread wait ${captured.threadId}\` and \`bb thread output ${captured.threadId}\` to read the answer. Ask at most once or twice, then continue on your own — that agent no longer owns this task.`,
+    `The source thread is \`${captured.threadId}\`. Read its recorded history for missing detail. Do not wake or message the source agent unless the user explicitly requests it.`,
   ];
 
   const header = [
@@ -449,38 +420,37 @@ export function renderHandoff(
       ? renderWorkingState(options.working, transfer, options.patchPath ?? null)
       : "";
 
+  const fidelity = `\n${fidelitySummary(captured)}\n\n${options?.archiveParts ? archiveManifest(options.archiveParts) : "Raw archive is not attached to this preview; use handoff export --out or start a handoff to receive it."}\n`;
+
   const rendered = captured.entries.map((entry) => renderEntry(entry, captured.providerId));
   const transcript = fitTranscript(
     rendered,
-    CAPS.totalDocBytes - header.length - latest.length - briefingSection.length - workingSection.length,
+    CAPS.totalDocBytes - Buffer.byteLength(header + latest + briefingSection + workingSection + fidelity + "\n## Transcript\n\n\n"),
+    captured.entries.flatMap((entry, index) => entry.kind === "user" ? [index] : []),
   );
 
-  return `${header}${workingSection}${latest}${briefingSection}\n## Transcript\n\n${transcript}\n`;
+  const doc = `${header}${workingSection}${latest}${briefingSection}${fidelity}\n## Transcript\n\n${transcript}\n`;
+  if (Buffer.byteLength(doc) > CAPS.totalDocBytes) throw new Error("Handoff metadata exceeds the document byte budget; export a smaller scope.");
+  return doc;
 }
 
 /** Keep the head and tail of the transcript when the whole thing won't fit. */
-export function fitTranscript(blocks: string[], budget: number): string {
+export function fitTranscript(blocks: string[], budget: number, priority: number[] = []): string {
   const joined = blocks.join("\n\n---\n\n");
-  if (joined.length <= budget) return joined;
-
-  const head: string[] = [];
-  const tail: string[] = [];
-  let used = 0;
-  const headCount = Math.min(2, blocks.length);
-  for (let i = 0; i < headCount; i++) {
-    head.push(blocks[i]!);
-    used += blocks[i]!.length + 10;
+  if (Buffer.byteLength(joined) <= budget) return joined;
+  const separator = "\n\n---\n\n";
+  const notice = (count: number) => `> [${count} earlier entries omitted to fit the handoff size budget; read the unabridged event archive]`;
+  let used = Buffer.byteLength(notice(blocks.length));
+  if (used > budget) throw new Error("Handoff transcript budget is too small even for its omission notice.");
+  const chosen = new Set<number>();
+  // Preserve user requirements first, then opening context and the recent tail.
+  const candidates = [...priority, 0, 1, ...blocks.map((_, i) => blocks.length - i - 1)];
+  for (const index of candidates) {
+    if (chosen.has(index) || blocks[index] === undefined) continue;
+    const size = Buffer.byteLength(blocks[index]! + separator);
+    if (used + size <= budget) { chosen.add(index); used += size; }
   }
-  for (let i = blocks.length - 1; i >= headCount; i--) {
-    const block = blocks[i]!;
-    if (used + block.length + 10 > budget) break;
-    tail.unshift(block);
-    used += block.length + 10;
-  }
-  const dropped = blocks.length - head.length - tail.length;
-  return [...head, `> [${dropped} earlier entries omitted to fit the handoff size budget]`, ...tail].join(
-    "\n\n---\n\n",
-  );
+  return [notice(blocks.length - chosen.size), ...[...chosen].sort((a, b) => a - b).map(i => blocks[i]!)].join(separator);
 }
 
 export function buildIntroPrompt(
@@ -500,7 +470,9 @@ export function buildIntroPrompt(
           `This thread runs on a different machine (${transfer.hostName ?? "this machine"}) than the session it continues (${transfer.sourceHostName ?? "the source machine"}), so the previous agent's files are not simply here — the handoff document explains what your workspace contains.`,
         ]
       : []),
-    "Read the attached handoff document in full — it contains the complete conversation transcript and the current state of the work.",
+    "Read the attached handoff document and its Context fidelity section. The readable transcript can be abbreviated; the attached JSONL event archive preserves the available captured BB events.",
+    "Read files in bounded chunks (for example, 100 lines or 8,000 characters per tool result), never one giant cat. Read all User sections and the latest result/briefing, then recover relevant omitted details from the archive. Tool output truncation is not successful reading.",
+    "Before continuing, identify the current goal, constraints, completed work and next step. Verify requirements from the beginning, middle and end; state any missing attachments or unread portions rather than claiming complete context.",
     ...(hasBriefing
       ? [
           "It also contains a briefing the outgoing agent wrote moments before this handoff — treat it as the freshest statement of state and intent.",
@@ -547,6 +519,18 @@ function resolveEnvironment(plan: TransferPlan, captured: CapturedSession): any 
   return { type: "host", hostId: plan.hostId, workspace: { type: "personal" } };
 }
 
+/**
+ * bb's built-in personal project. bb only creates personal workspaces inside
+ * it, and refuses one in any other project ("Personal workspaces are only
+ * supported for the personal project").
+ */
+export const PERSONAL_PROJECT_ID = "proj_personal";
+
+/** The project the new thread is created in. */
+function targetProjectId(plan: TransferPlan, captured: CapturedSession): string {
+  return plan.workspace === "personal" ? PERSONAL_PROJECT_ID : captured.projectId;
+}
+
 export interface HandoffResult {
   newThreadId: string;
   attachmentPath: string;
@@ -582,13 +566,24 @@ export async function startHandoff(bb: BbPluginApi, request: HandoffRequest): Pr
     );
   }
   inFlightHandoffs.add(request.sourceThreadId);
+  let spawning: string | null = null;
   const publish = (stage: string, extra?: Record<string, unknown>) =>
     bb.realtime.publish(REALTIME_CHANNEL, { sourceThreadId: request.sourceThreadId, stage, ...extra });
   try {
-    return await runHandoff(bb, request, publish);
+    return await runHandoff(bb, request, publish, (title) => {
+      spawning = title;
+    });
   } catch (error) {
-    publish("failed", { message: error instanceof Error ? error.message : String(error) });
-    throw error;
+    // Reads were already repeated; what is left is a write bb never answered.
+    // Repeating that could start a second thread, so say where it stands instead.
+    const failure = !isUnanswered(error) ? error : new TransferError(
+      spawning === null
+        ? "The connection to bb was lost during the handoff. No thread was started, so it is safe to try again."
+        : `The connection to bb was lost while the new thread was starting, so it may exist already. Look for "${spawning}" in the thread list before you hand off again.`,
+      { cause: error },
+    );
+    publish("failed", { message: failure instanceof Error ? failure.message : String(failure) });
+    throw failure;
   } finally {
     inFlightHandoffs.delete(request.sourceThreadId);
   }
@@ -598,6 +593,8 @@ async function runHandoff(
   bb: BbPluginApi,
   request: HandoffRequest,
   publish: (stage: string, extra?: Record<string, unknown>) => void,
+  /** Called right before the thread is requested: from then on it may exist. */
+  onSpawn: (title: string) => void,
 ): Promise<HandoffResult> {
   publish("capturing");
   const captured = await captureThread(bb, request.sourceThreadId, { untilSeq: request.untilSeq });
@@ -618,7 +615,7 @@ async function runHandoff(
   // appears in the transcript — it travels only as its own document section.
   let briefing: string | null = null;
   let briefingOutcome: BriefingOutcome = "off";
-  if (request.briefing) {
+  if (request.briefing && request.untilSeq == null) {
     publish("briefing");
     const result = await requestBriefing(bb, request.sourceThreadId);
     briefing = result.text;
@@ -631,7 +628,13 @@ async function runHandoff(
   let patchPath: string | null = null;
   if (transfer.crossMachine && captured.environmentId) {
     publish("working-state");
-    working = await captureWorkingState(bb, captured.environmentId);
+    try {
+      working = await captureWorkingState(bb, captured.environmentId);
+    } catch (error) {
+      transfer.notes.push(
+        `The git state of the source workspace could not be read, so any uncommitted changes on ${transfer.sourceHostName ?? "the source machine"} did not travel. Check there before redoing that work. (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
     if (working?.patch && transfer.hostId) {
       patchPath = await deliverPatch(bb, {
         hostId: transfer.hostId,
@@ -648,7 +651,9 @@ async function runHandoff(
 
   publish("rendering");
   const sameFamily = request.providerId === captured.providerId;
+  const archiveParts = buildEventArchive(captured);
   const doc = renderHandoff(captured, new Date(), briefing, {
+    archiveParts,
     sameFamily,
     transfer,
     working,
@@ -656,22 +661,39 @@ async function runHandoff(
   });
   const bytes = new TextEncoder().encode(doc);
 
+  // The new thread can only attach a document uploaded to its own project.
+  const projectId = targetProjectId(transfer, captured);
   publish("uploading");
   const uploaded = await bb.sdk.projects.attachments.upload({
-    projectId: captured.projectId,
+    projectId,
     clientFile: bytes,
     filename: `handoff-${captured.threadId}-${Date.now()}.md`,
     mimeType: "text/markdown",
   });
 
+  const archiveUploads = [];
+  for (const part of archiveParts) {
+    archiveUploads.push(await bb.sdk.projects.attachments.upload({
+      projectId, clientFile: part.bytes,
+      filename: part.name, mimeType: "application/x-ndjson",
+    }));
+  }
+
   publish("spawning");
+  const title = `${captured.untilSeq != null ? "Handoff from message" : "Handoff"}: ${captured.title}`;
+  onSpawn(title);
   const thread = await bb.sdk.threads.spawn({
-    projectId: captured.projectId,
+    projectId,
     providerId: request.providerId,
+    executionInputSources: {
+      providerId: "explicit",
+      ...(request.model ? { model: "explicit" as const } : {}),
+      ...(request.reasoningLevel ? { reasoningLevel: "explicit" as const } : {}),
+    },
     ...(request.model ? { model: request.model } : {}),
     ...(request.reasoningLevel ? { reasoningLevel: request.reasoningLevel } : {}),
     environment,
-    title: `${captured.untilSeq != null ? "Handoff from message" : "Handoff"}: ${captured.title}`,
+    title,
     input: [
       {
         type: "text",
@@ -685,6 +707,8 @@ async function runHandoff(
         sizeBytes: uploaded.sizeBytes,
         ...(uploaded.mimeType ? { mimeType: uploaded.mimeType } : {}),
       },
+      ...archiveUploads.map(file => ({ type: "localFile" as const, path: file.path,
+        name: file.name, sizeBytes: file.sizeBytes, ...(file.mimeType ? { mimeType: file.mimeType } : {}) })),
     ],
   });
 

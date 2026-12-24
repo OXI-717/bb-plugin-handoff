@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import type { BbPluginApi } from "@bb/plugin-sdk";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
-  BRIEFING_POLL_MS,
+  blockBriefing,
   HISTORY_LIMIT,
   settleBriefing,
   settleVerification,
@@ -15,7 +15,7 @@ interface RecordedCall {
 
 /**
  * Minimal hand-rolled fake of the narrow BbPluginApi surface startHandoff
- * touches (the packed @bb/plugin-sdk testing harness is not distributed with
+ * touches (the packed @get-bb/plugin-sdk testing harness is not distributed with
  * this bb build). Live behavior is covered by the bb plugin dev loop.
  */
 function makeFakeBb(
@@ -78,8 +78,10 @@ function makeFakeBb(
           record("threads.send", args);
           if (options.briefingAsksQuestion) {
             // The agent stops to ask instead of answering: the thread stays
-            // active, so no idle ever arrives for this turn.
+            // active, so no idle ever arrives for this turn. bb announces the
+            // question with interaction.pending, which server.ts forwards.
             blocked = true;
+            queueMicrotask(() => blockBriefing("thr_src"));
             return;
           }
           // The briefing turn "completes" right after the send resolves.
@@ -87,25 +89,10 @@ function makeFakeBb(
             settleBriefing("thr_src", options.briefingReply ?? "Briefing: step one is done."),
           );
         },
-        interactions: {
-          list: async (args: unknown) => {
-            record("threads.interactions.list", args);
-            return blocked
-              ? [
-                  {
-                    id: "int_1",
-                    threadId: "thr_src",
-                    status: "pending",
-                    payload: { kind: "user_question" },
-                  },
-                ]
-              : [];
-          },
-        },
         events: {
-          list: async (args: unknown) => {
+          list: async (args: { afterSeq?: string }) => {
             record("threads.events.list", args);
-            return events;
+            return events.filter((event) => event.seq > Number(args.afterSeq ?? 0));
           },
         },
         output: async (args: unknown) => {
@@ -135,12 +122,13 @@ function makeFakeBb(
         attachments: {
           upload: async (args: unknown) => {
             record("attachments.upload", args);
+            const input = args as { filename: string; clientFile: Uint8Array; mimeType: string };
             return {
               type: "localFile",
-              path: "attachments/handoff.md",
-              name: "handoff.md",
-              sizeBytes: 1234,
-              mimeType: "text/markdown",
+              path: `attachments/${input.filename}`,
+              name: input.filename,
+              sizeBytes: input.clientFile.byteLength,
+              mimeType: input.mimeType,
             };
           },
         },
@@ -184,12 +172,22 @@ describe("startHandoff", () => {
     };
     expect(spawn.providerId).toBe("codex");
     expect(spawn.model).toBe("gpt-5.6-sol");
+    expect(spawn).toMatchObject({ executionInputSources: { providerId: "explicit", model: "explicit" } });
+    expect(spawn).not.toHaveProperty("lifecycleOwnerThreadId");
+    expect(spawn).not.toHaveProperty("parentThreadId");
+    const uploads = calls.filter(call => call.method === "attachments.upload");
+    expect(uploads).toHaveLength(2);
+    const archive = uploads[1]!.args as { clientFile: Uint8Array; filename: string };
+    expect(archive.filename).toMatch(/events-001\.jsonl$/);
+    expect(new TextDecoder().decode(archive.clientFile)).toContain("Build the feature");
+    expect(spawn.input).toHaveLength(3);
     expect(spawn.environment).toEqual({ type: "reuse", environmentId: "env_1" });
     expect(spawn.title).toBe("Handoff: Build feature X");
     expect(spawn.input[0]!.type).toBe("text");
     expect(spawn.input[0]!.text).toContain("handed off from claude-code");
     expect(spawn.input[0]!.text).toContain("Prefer small commits.");
-    expect(spawn.input[1]).toMatchObject({ type: "localFile", path: "attachments/handoff.md" });
+    expect(spawn.input[1]).toMatchObject({ type: "localFile", path: expect.stringMatching(/^attachments\/handoff-thr_src-\d+\.md$/) });
+    expect(spawn.input[2]!.path).not.toBe(spawn.input[1]!.path);
 
     const historyKeys = [...kv.keys()].filter((key) => key.startsWith("handoff:"));
     expect(historyKeys).toHaveLength(1);
@@ -198,6 +196,26 @@ describe("startHandoff", () => {
       .filter((call) => call.method === "realtime:handoff:progress")
       .map((call) => (call.args as { stage: string }).stage);
     expect(stages).toEqual(["capturing", "rendering", "uploading", "spawning", "done"]);
+  });
+
+  it("spawns a personal-workspace handoff in bb's personal project", async () => {
+    const { bb, calls } = makeFakeBb();
+    await startHandoff(bb, { sourceThreadId: "thr_src", providerId: "codex", workspace: "personal" });
+    const upload = calls.find((call) => call.method === "attachments.upload")!.args as { projectId: string };
+    const spawn = calls.find((call) => call.method === "threads.spawn")!.args as {
+      projectId: string;
+      environment: { type: string; workspace: { type: string } };
+    };
+    expect(spawn.environment.workspace).toEqual({ type: "personal" });
+    expect(spawn.projectId).toBe("proj_personal");
+    // bb only lets a thread attach a document uploaded to its own project.
+    expect(upload.projectId).toBe("proj_personal");
+    // Every attachment goes there, the event archive included: a thread can
+    // only read files uploaded to its own project.
+    const uploads = calls.filter((call) => call.method === "attachments.upload")
+      .map((call) => call.args as { projectId: string; filename: string });
+    expect(uploads.length).toBeGreaterThan(1);
+    expect(uploads.map((entry) => entry.projectId)).toEqual(uploads.map(() => "proj_personal"));
   });
 
   it("passes the requested thinking effort to the target thread", async () => {
@@ -249,6 +267,7 @@ describe("startHandoff", () => {
       providerId: "codex",
       workspace: "reuse",
       untilSeq: 2,
+      briefing: true,
     });
 
     const upload = calls.find((call) => call.method === "attachments.upload")!.args as {
@@ -259,20 +278,23 @@ describe("startHandoff", () => {
     expect(doc).toContain("partial capture");
     expect(doc).not.toContain("Done with step one.");
     expect(doc).not.toContain("Step one done.");
+    expect(calls.some(call => call.method === "threads.send")).toBe(false);
+    const archive = calls.filter(call => call.method === "attachments.upload")[1]!.args as { clientFile: Uint8Array };
+    expect(new TextDecoder().decode(archive.clientFile)).not.toContain("Done with step one.");
 
     const spawn = calls.find((call) => call.method === "threads.spawn")!.args as { title: string };
     expect(spawn.title).toBe("Handoff from message: Build feature X");
   });
 
-  it("tells the next agent how to reach the source thread", async () => {
+  it("keeps source history reachable without waking the original agent", async () => {
     const { bb, calls } = makeFakeBb();
     await startHandoff(bb, { sourceThreadId: "thr_src", providerId: "codex", workspace: "reuse" });
     const upload = calls.find((call) => call.method === "attachments.upload")!.args as {
       clientFile: Uint8Array;
     };
     const doc = new TextDecoder().decode(upload.clientFile);
-    expect(doc).toContain('bb thread tell thr_src "<your question>" --mode queue');
-    expect(doc).toContain("bb thread output thr_src");
+    expect(doc).toContain("The source thread is `thr_src`");
+    expect(doc).toContain("Do not wake or message the source agent");
   });
 
   it("with briefing, asks the idle source agent and embeds its answer", async () => {
@@ -392,13 +414,11 @@ describe("startHandoff", () => {
         workspace: "reuse",
         briefing: true,
       });
-      // Well short of BRIEFING_TIMEOUT_MS: the point is that it does not sit
-      // there for the full 90s waiting on a turn that cannot finish.
-      for (let tick = 0; tick < 5; tick++) await vi.advanceTimersByTimeAsync(BRIEFING_POLL_MS);
+      // No timer is advanced: the handoff must not sit there for the full
+      // BRIEFING_TIMEOUT_MS waiting on a turn that cannot finish.
       const result = await running;
 
       expect(result.briefing).toBe("skipped-blocked");
-      expect(calls.some((call) => call.method === "threads.interactions.list")).toBe(true);
       // The question is the user's to answer — the handoff only reports it.
       expect(calls.some((call) => call.method.startsWith("threads.interactions.cancel"))).toBe(false);
 
@@ -483,5 +503,64 @@ describe("startHandoff", () => {
     expect(keys).toHaveLength(HISTORY_LIMIT);
     expect(keys).not.toContain(`handoff:${base}:thr_0`);
     expect(keys.some((key) => key.endsWith(":thr_new"))).toBe(true);
+  });
+});
+
+describe("startHandoff when the connection to bb drops", () => {
+  const request = { sourceThreadId: "thr_src", providerId: "codex", workspace: "reuse" as const };
+
+  /** Drop the connection on the first `times` calls of one sdk method, and count its calls. */
+  function dropConnection(bb: BbPluginApi, path: string, times = Infinity) {
+    const names = path.split(".");
+    const method = names.pop()!;
+    // deno-lint-ignore no-explicit-any
+    const area = names.reduce((at: any, name) => at[name], bb.sdk);
+    const original = area[method];
+    const seen = { calls: 0 };
+    area[method] = async (args: unknown) => {
+      if (++seen.calls <= times) {
+        throw Object.assign(new TypeError("fetch failed"), {
+          cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+        });
+      }
+      return original(args);
+    };
+    return seen;
+  }
+
+  it.each(["threads.get", "environments.get", "threads.events.list"])(
+    "repeats the read %s and still starts exactly one thread",
+    async (path) => {
+      const { bb, calls } = makeFakeBb();
+      const seen = dropConnection(bb, path, 1);
+      await expect(startHandoff(bb, request)).resolves.toMatchObject({ newThreadId: "thr_new" });
+      expect(seen.calls).toBeGreaterThan(1);
+      expect(calls.filter((call) => call.method === "threads.spawn")).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ["projects.attachments.upload", /No thread was started, so it is safe to try again/],
+    ["threads.spawn", /may exist already.*"Handoff: Build feature X"/],
+  ])("never repeats %s, and says what that leaves behind", async (path, message) => {
+    const { bb, calls } = makeFakeBb();
+    const seen = dropConnection(bb, path);
+    await expect(startHandoff(bb, request)).rejects.toThrow(message);
+    expect(seen.calls).toBe(1);
+    const failure = calls.filter((call) => call.method === "realtime:handoff:progress").at(-1)!.args;
+    expect(failure).toMatchObject({ stage: "failed", message: expect.stringMatching(message) });
+  });
+
+  it("asks for the briefing once and goes on without it", async () => {
+    const { bb } = makeFakeBb();
+    const seen = dropConnection(bb, "threads.send");
+    const result = await startHandoff(bb, { ...request, briefing: true });
+    expect(result).toMatchObject({ newThreadId: "thr_new", briefing: "skipped-unanswered" });
+    expect(seen.calls).toBe(1);
+  });
+
+  it("passes on what bb itself answered", async () => {
+    const { bb } = makeFakeBb({ spawnError: new Error("HTTP 400: Unknown provider") });
+    await expect(startHandoff(bb, request)).rejects.toThrow(/^HTTP 400: Unknown provider$/);
   });
 });

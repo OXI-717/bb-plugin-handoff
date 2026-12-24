@@ -12,10 +12,11 @@ import {
   useBbNavigate,
   useRealtime,
   useRpc,
-} from "@bb/plugin-sdk/app";
+} from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "./server";
 import { AdoptSection } from "./adopt/section";
+import {RemoteHandoffPanel} from './remote-panel';
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 // bb's vendored controls carry no coarse-pointer sizing of their own — the app
@@ -42,6 +43,7 @@ import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { providerMarkStyle, type ProviderIconTint } from "@/lib/provider-icon";
 import { omitUndefined } from "@/lib/rpc-input";
 import { cn } from "@/lib/utils";
 
@@ -58,9 +60,8 @@ interface Machine {
 interface PrepStats {
   title: string;
   providerId: string;
-  turns: number;
-  entries: number;
-  docBytes: number;
+  /** Null when the session is too long to measure while the panel waits. */
+  size: { turns: number; entries: number; docBytes: number } | null;
   nativeSessionPath: string | null;
   workspacePath: string | null;
   branchName: string | null;
@@ -73,6 +74,7 @@ interface TargetProvider {
   displayName: string;
   available: boolean;
   logoUrl: string | null;
+  iconTint?: ProviderIconTint | null;
 }
 
 interface HandoffRow {
@@ -202,12 +204,19 @@ function timeAgo(at: number): string {
 
 function ProviderMark({ provider, className }: { provider: TargetProvider; className?: string }) {
   if (provider.logoUrl) {
+    // A mask, not an <img>: the logo is drawn in currentColor, which an <img>
+    // resolves to black, invisible on a dark theme (lib/provider-icon.ts).
     return (
-      <img
-        src={provider.logoUrl}
-        alt=""
-        className={cn("shrink-0 rounded-md border border-border bg-background object-contain p-1", className)}
-      />
+      <span
+        aria-hidden
+        className={cn("flex shrink-0 rounded-md border border-border bg-background p-1", className)}
+      >
+        <span
+          data-provider-mark=""
+          className="size-full"
+          style={providerMarkStyle(provider.logoUrl, provider.iconTint ?? null)}
+        />
+      </span>
     );
   }
   return (
@@ -261,7 +270,7 @@ type ModelOption = {
   model: string;
   displayName: string;
   isDefault: boolean;
-  defaultReasoningEffort: ReasoningLevel;
+  defaultReasoningEffort: ReasoningLevel | null;
   supportedReasoningEfforts: { reasoningEffort: ReasoningLevel; description: string }[];
 };
 
@@ -282,7 +291,7 @@ interface HandoffScope {
   messageRole: "user" | "assistant";
 }
 
-/** Parse the params a messageAction's openPanel call handed this tab. */
+/** Parse the params the "Hand off from here" message action opened this tab with. */
 function parseScope(params: unknown): HandoffScope | null {
   if (!params || typeof params !== "object") return null;
   const record = params as Record<string, unknown>;
@@ -298,6 +307,7 @@ function parseScope(params: unknown): HandoffScope | null {
 function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
+  const [remoteMode,setRemoteMode]=useState(false);
 
   const initialScope = useMemo(() => parseScope(params), [params]);
   const [scopeCleared, setScopeCleared] = useState(false);
@@ -308,6 +318,9 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
   const [statsError, setStatsError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const [providers, setProviders] = useState<TargetProvider[] | null>(null);
+  /** Why the agents could not be listed. Not the same as there being none. */
+  const [targetsError, setTargetsError] = useState<string | null>(null);
+  const [targetsRetry, setTargetsRetry] = useState(0);
   const [providerId, setProviderId] = useState<string>("");
   const [models, setModels] = useState<ModelOption[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
@@ -326,7 +339,7 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
   const [history, setHistory] = useState<HandoffRow[]>([]);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [preview, setPreview] = useState<{ doc: string; docBytes: number; truncated: boolean } | null>(null);
-  const [previewError, setPreviewError] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   useRealtime("handoff:verify", (payload) => {
     const data = payload as { targetThreadId?: string; verification?: string };
@@ -378,22 +391,30 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
   useEffect(() => {
     let cancelled = false;
     setProviders(null);
+    setTargetsError(null);
     rpc
       .call("listTargets", { threadId, ...(machineId ? { machineId } : {}) })
-      .then((result) => {
+      .then(({ providers: found, machines: known, sourceMachineId: source }) => {
         if (cancelled) return;
-        setProviders(result.providers);
-        setMachines(result.machines);
-        setSourceMachineId(result.sourceMachineId);
+        setMachines(known);
+        setSourceMachineId(source);
+        if (found === null) {
+          const asked = known.find((machine) => machine.id === (machineId || source));
+          setTargetsError(`${asked?.name ?? "The machine"} did not answer in time.`);
+          return;
+        }
+        setProviders(found);
         setProviderId((current) =>
-          current && !result.providers.some((p) => p.id === current && p.available) ? "" : current,
+          current && !found.some((p) => p.id === current && p.available) ? "" : current,
         );
       })
-      .catch(() => !cancelled && setProviders([]));
+      .catch((error: unknown) => {
+        if (!cancelled) setTargetsError(error instanceof Error ? error.message : String(error));
+      });
     return () => {
       cancelled = true;
     };
-  }, [rpc, threadId, retryNonce, machineId]);
+  }, [rpc, threadId, targetsRetry, machineId]);
 
   useEffect(() => {
     if (!providerId) return;
@@ -499,20 +520,34 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
     if (fallback) setWorkspace(fallback.value);
   }, [workspace, workspaceBlocker]);
 
-  // A scope change (cleared banner) invalidates any cached preview.
+  /** The preview being rendered; a long session takes a while. */
+  const previewRequest = useRef<symbol | null>(null);
+
+  // A scope change (cleared banner) invalidates any preview, cached or on its way.
   useEffect(() => {
+    previewRequest.current = null;
     setPreview(null);
-    setPreviewError(false);
+    setPreviewError(null);
   }, [upToSeq]);
 
   const openPreview = useCallback(() => {
     setPreviewOpen(true);
-    if (preview || previewError) return;
+    if (preview || previewRequest.current) return;
+    const request = Symbol("preview");
+    previewRequest.current = request;
+    const settle = (apply: () => void) => {
+      if (previewRequest.current !== request) return;
+      previewRequest.current = null;
+      apply();
+    };
+    setPreviewError(null);
     rpc
       .call("previewHandoff", omitUndefined({ threadId, upToSeq }))
-      .then(setPreview)
-      .catch(() => setPreviewError(true));
-  }, [rpc, threadId, upToSeq, preview, previewError]);
+      .then((result) => settle(() => setPreview(result)))
+      .catch((error: unknown) =>
+        settle(() => setPreviewError(error instanceof Error ? error.message : String(error))),
+      );
+  }, [rpc, threadId, upToSeq, preview]);
 
   // `pending` swaps the button for the progress rail, but only on the next
   // render — a second activation in the same tick still gets through. The
@@ -573,11 +608,14 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
   );
   const stageIndex = railStages.findIndex((step) => step.key === stage);
 
+  if(remoteMode)return <RemoteHandoffPanel threadId={threadId} upToSeq={upToSeq} onBack={()=>setRemoteMode(false)}/>;
+
   return (
     <TooltipProvider delayDuration={200}>
       <div className="flex h-full flex-col">
         <div className="flex-1 overflow-y-auto">
           <div className="flex flex-col gap-6 p-4">
+            <Button variant="outline" onClick={()=>setRemoteMode(true)} disabled={pending}>🌐 Hand off to an independent BB server</Button>
             {/* Partial-scope banner (opened from a message action) */}
             {scope ? (
               <div className="flex items-start gap-2.5 rounded-lg border border-primary/30 bg-primary/5 p-2.5">
@@ -648,11 +686,17 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
                 <div className="flex flex-col gap-1">
                   <p className="truncate text-sm font-medium">{stats.title}</p>
                   <p className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
-                    <span>{stats.turns} {stats.turns === 1 ? "turn" : "turns"}</span>
-                    <span aria-hidden>·</span>
-                    <span>{stats.entries} entries</span>
-                    <span aria-hidden>·</span>
-                    <span>{formatBytes(stats.docBytes)}</span>
+                    {stats.size ? (
+                      <>
+                        <span>{stats.size.turns} {stats.size.turns === 1 ? "turn" : "turns"}</span>
+                        <span aria-hidden>·</span>
+                        <span>{stats.size.entries} entries</span>
+                        <span aria-hidden>·</span>
+                        <span>{formatBytes(stats.size.docBytes)}</span>
+                      </>
+                    ) : (
+                      <span>Long session, read in full when you hand it off</span>
+                    )}
                     {stats.branchName ? (
                       <>
                         <span aria-hidden>·</span>
@@ -727,7 +771,18 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
             {/* Target picker */}
             <div className="flex flex-col gap-2">
               <Label>Continue with</Label>
-              {providers === null ? (
+              {targetsError ? (
+                <Alert variant="destructive">
+                  <AlertTitle>Couldn&apos;t list the agents</AlertTitle>
+                  <AlertDescription className="flex flex-col items-start gap-2">
+                    {targetsError}
+                    <Button size="sm" variant="outline" onClick={() => setTargetsRetry((n) => n + 1)}>
+                      <Icon name="RotateCcw" aria-hidden />
+                      Retry
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              ) : providers === null ? (
                 <div className="grid grid-cols-2 gap-2">
                   <Skeleton className="h-[52px]" />
                   <Skeleton className="h-[52px]" />
@@ -1021,13 +1076,13 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
                         <Icon
                           name="CircleCheck"
                           className="size-3 shrink-0 text-primary"
-                          aria-label="The receiving agent confirmed the pickup"
+                          aria-label="First reply received; context comprehension has not been verified"
                         />
                       ) : row.verification === "failed" ? (
                         <Icon
                           name="AlertTriangle"
                           className="size-3 shrink-0 text-destructive"
-                          aria-label="The receiving thread may not have picked up the context"
+                          aria-label="The receiving thread failed or returned no answer"
                         />
                       ) : null}
                     </span>
@@ -1086,7 +1141,6 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
                 variant="ghost"
                 size="sm"
                 onClick={openPreview}
-                disabled={!stats}
                 className="max-md:pointer-coarse:h-10"
               >
                 <Icon name="FileText" aria-hidden />
@@ -1094,7 +1148,7 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
               </Button>
               <Button
                 onClick={() => void start()}
-                disabled={!providerId || !stats}
+                disabled={!selectedProvider}
                 className="min-w-0 max-md:pointer-coarse:h-10"
               >
                 <span className="truncate">
@@ -1113,13 +1167,15 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
               <DialogTitle>Handoff document</DialogTitle>
               <DialogDescription>
                 {preview
-                  ? `${formatBytes(preview.docBytes)} — exactly what the next agent receives${preview.truncated ? " (preview shortened)" : ""}`
-                  : "Rendering the document…"}
+                  ? `${formatBytes(preview.docBytes)} — transcript preview; delivery adds the event archive and any briefing${preview.truncated ? " (preview shortened)" : ""}`
+                  : previewError
+                    ? "Couldn't render the preview."
+                    : "Rendering the document…"}
               </DialogDescription>
             </DialogHeader>
             <div className="max-h-[65vh] overflow-y-auto rounded-md border bg-muted/30 p-4">
               {previewError ? (
-                <p className="text-sm text-destructive">Couldn&apos;t render the preview.</p>
+                <p className="text-sm text-destructive">{previewError}</p>
               ) : preview ? (
                 <Markdown content={preview.doc} />
               ) : (
@@ -1162,9 +1218,11 @@ function HandoffPanel({ threadId, params }: { threadId: string; params?: unknown
 }
 
 export default definePluginApp((app) => {
-  app.slots.threadPanelAction({
+  app.slots.experimental_tab({
+    context: { kind: "thread" },
+    availability: "action",
     id: "handoff",
-    title: "Hand off",
+    title: "OXI Handoff",
     icon: "ArrowTurnForward",
     layout: "flush",
     component: HandoffPanel,
@@ -1173,10 +1231,10 @@ export default definePluginApp((app) => {
     id: "handoff-from-here",
     title: "Hand off from here",
     icon: "ArrowTurnForward",
-    run: ({ message, openPanel }) => {
-      const opened = openPanel({
-        actionId: "handoff",
-        title: "Hand off",
+    run: ({ message, panel }) => {
+      const opened = panel.openTab({
+        tab: { id: "handoff", context: { kind: "thread" }, availability: "action" },
+        title: "OXI Handoff",
         params: {
           upToSeq: message.sourceSeqEnd,
           messagePreview: message.text.replace(/\s+/g, " ").trim().slice(0, 200),
