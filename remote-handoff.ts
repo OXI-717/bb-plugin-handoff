@@ -9,7 +9,9 @@ const target=z.object({serverId:z.string().regex(/^[a-z][a-z0-9-]{0,39}$/),proje
 const result=z.object({operationId:z.string().uuid(),state:z.enum(['prepared','uploading','ready','creating','complete','uncertain']),serverId:z.string(),projectId:id('proj'),hostId:id('host'),environmentId:id('env'),threadId:id('thr').nullable(),uploaded:z.number()});
 const servers=z.array(z.object({serverId:z.string(),projectId:id('proj'),label:z.string(),available:z.boolean(),targets:z.array(z.object({hostId:id('host'),hostName:z.string(),environmentId:id('env'),path:z.string().nullable()}))}));
 const options=z.object({providers:z.array(z.object({id:z.string(),displayName:z.string(),available:z.boolean()})),models:z.array(z.object({model:z.string(),displayName:z.string(),isDefault:z.boolean(),defaultReasoningEffort:z.string().nullable(),supportedReasoningEfforts:z.array(z.object({reasoningEffort:z.string(),description:z.string()}))}))});
-const selection=target.extend({providerId:z.string().min(1).max(120),model:z.string().min(1).max(160),reasoningLevel:z.enum(['none','minimal','low','medium','high','xhigh','max']).optional()}).strict();
+/** The levels the federation plugin passes on. A remote model may list newer ones. */
+const reasoningLevel=z.enum(['none','minimal','low','medium','high','xhigh','max']);
+const selection=target.extend({providerId:z.string().min(1).max(120),model:z.string().min(1).max(160),reasoningLevel:reasoningLevel.optional()}).strict();
 const sourceScope=z.object({serverId:target.shape.serverId,projectId:id('proj')}).strict();
 const scope=z.object({source:sourceScope.optional(),threadId:id('thr'),upToSeq:z.number().int().positive().optional()}).strict();
 const storedPath=z.string().min(1).max(255).regex(/^[a-zA-Z0-9][a-zA-Z0-9_. -]*$/).refine(v=>!v.includes('..'));
@@ -176,7 +178,14 @@ export function createRemoteHandlers(bb:BbPluginApi){
  });
  return {
   remoteTargets:(_input?:null,caller?:Caller)=>ask('the remote servers','handoffTargets',null,servers,caller),
-  remoteOptions:(input:z.infer<typeof target>&{providerId?:string},caller?:Caller)=>ask('the agents on the remote server','handoffOptions',input,options,caller),
+  async remoteOptions(input:z.infer<typeof target>&{providerId?:string},caller?:Caller){
+   const found=await ask('the agents on the remote server','handoffOptions',input,options,caller);
+   // Offer only what a transfer accepts: starting one with any other level fails, and it cannot be started twice.
+   const known=(level:string|null)=>reasoningLevel.safeParse(level).success;
+   return {...found,models:found.models.map(model=>({...model,
+    defaultReasoningEffort:known(model.defaultReasoningEffort)?model.defaultReasoningEffort:null,
+    supportedReasoningEfforts:model.supportedReasoningEfforts.filter(effort=>known(effort.reasoningEffort))}))};
+  },
   async remotePrepare(input:z.infer<typeof scope>,caller?:Caller){
    const captured=await captureRemoteSnapshot(sourceApi(input.source),input,true,caller?.experimental_signal),{archive,digest,archiveFiles,...summary}=captured;
    const value={...summary,snapshotId:randomUUID()};

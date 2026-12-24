@@ -47,6 +47,10 @@ can still contain private data: only transfer a source you intend to share.
   An interrupted transfer can leave uploaded files or a created thread remotely.
   Use **Check transfer status** before manually starting another transfer.
 - A returned thread ID confirms creation, not model completion or comprehension.
+- **Open the remote session** stays on this BB's address: the Federation plugin
+  serves the remote project and thread there.
+- Only reasoning levels the Federation plugin can pass on are offered. For a model
+  whose default is a newer level, the choice starts at **Provider default**.
 - Federation uses internal client transport hooks. The handoff RPC exception is
   a fixed method list; legacy machine-management RPCs remain unsupported remotely.
 

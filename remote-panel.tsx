@@ -127,6 +127,7 @@ export function RemoteHandoffPanel({threadId,upToSeq,onBack}:{threadId:string,up
   <Button onClick={()=>void start()} disabled={pending||attempted||!preview||!target||!providerId||!model||!!selectionProblem}>Copy selected context and start remote session</Button>
   {stage&&<p className="text-sm" role="status">{stage}</p>}{error&&<p className="text-sm text-destructive" role="alert">{error}</p>}
   {attempted&&<Button variant="outline" onClick={()=>void status()} disabled={pending}>Check transfer status (does not resend)</Button>}
+  {/* The federation plugin opens remote projects and threads at this BB's own address. */}
   {complete&&<a className="underline" href={`/projects/${encodeURIComponent(complete.projectId)}/threads/${encodeURIComponent(complete.threadId)}`}>Open the remote session</a>}
  </div>;
 }

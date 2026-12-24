@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   droppedConnection,
   isUnanswered,
+  NoAnswerError,
   READ_ATTEMPTS,
   READ_TIMEOUT_MS,
   readFromBb,
@@ -105,6 +106,16 @@ describe("readFromBb", () => {
     const refusal = answered(500);
     const read = vi.fn(async () => { throw refusal; });
     await expect(readFromBb("it", read)).rejects.toBe(refusal);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes the SDK's own request limit for silence, not for an answer", async () => {
+    const limit = Object.assign(new Error("BB request timed out"), { name: "BbRequestTimeoutError" });
+    const read = vi.fn(async () => { throw limit; });
+    const error = await readFromBb("the history", read).catch((error: unknown) => error as Error);
+    expect(error).toBeInstanceOf(NoAnswerError);
+    expect((error as Error).message).toMatch(/did not answer in time while reading the history/);
+    expect((error as Error).cause).toBe(limit);
     expect(read).toHaveBeenCalledTimes(1);
   });
 

@@ -100,7 +100,14 @@ export async function readFromBb<T>(
       if (result !== TIMED_OUT) return result;
     } catch (error) {
       const code = droppedConnection(error);
-      if (code === null) throw error;
+      if (code === null) {
+        if (!isUnanswered(error)) throw error;
+        // The SDK's own limit on a request ran out before this one did.
+        throw new NoAnswerError(
+          `bb did not answer in time while reading ${what}. Reading changes nothing, so it is safe to try again.`,
+          { cause: error },
+        );
+      }
       if (attempt === READ_ATTEMPTS) {
         throw new NoAnswerError(
           `The connection to bb was dropped ${attempt} times in a row while reading ${what} (${code}). Reading changes nothing, so it is safe to try again.`,

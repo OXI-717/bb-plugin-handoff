@@ -3,7 +3,7 @@ const cleanups:Array<()=>Promise<void>>=[];
 afterEach(async()=>{vi.useRealTimers();for(const stop of cleanups.splice(0))await stop();});
 function deferred(){let resolve!:()=>void;const promise=new Promise<void>(r=>{resolve=r;});return {promise,resolve};}
 async function settled(h:any,id:string){await expect.poll(()=>h.store.get(`remote-handoff:${id}`)?.state).toMatch(/^(complete|uncertain)$/);return h.store.get(`remote-handoff:${id}`);}
-import {captureRemoteSnapshot,createRemoteHandlers} from './remote-handoff';
+import {captureRemoteSnapshot,createRemoteHandlers,remoteRpcShape} from './remote-handoff';
 
 const request=(seq:number,text:string)=>({threadId:'thr_local',seq,type:'client/turn/requested',data:{initiator:'user',input:[{type:'text',text}]}});
 function harness(rows:any[]=[request(1,'first'),request(2,'last')]){
@@ -157,7 +157,7 @@ describe('large remote history',()=>{
   const {gunzipSync}=await import('node:zlib');
   const decoded=gunzipSync(Buffer.from(part.data,'base64')).toString();
   expect(decoded).toBe(rows.map(r=>JSON.stringify(r)+'\n').join(''));
- });
+ },30_000);
 });
 
 
@@ -168,9 +168,21 @@ describe('packed transfer capacity',()=>{
   await expect(createRemoteHandlers(h.bb).remotePrepare({threadId:'thr_local'})).rejects.toThrow('16 MiB');
   expect(h.store.size).toBe(0);
   expect(h.calls.some(c=>c.kind==='rpc')).toBe(false);
- });
+ },30_000);
 });
 
+it('offers only the reasoning levels a transfer can carry',async()=>{
+ const h=harness(),{model:_model,attachments:_files,instructions:_text,...at}=target,efforts=(...levels:string[])=>levels.map(reasoningEffort=>({reasoningEffort,description:''}));
+ h.bb.sdk.plugins.callRpc=async()=>({providers:[],models:[
+  {model:'newest',displayName:'Newest',isDefault:true,defaultReasoningEffort:'ultra',supportedReasoningEfforts:efforts('high','max','ultracode','ultra')},
+  {model:'usual',displayName:'Usual',isDefault:false,defaultReasoningEffort:'high',supportedReasoningEfforts:efforts('low','high')},
+ ]});
+ const {models}=await createRemoteHandlers(h.bb).remoteOptions(at);
+ expect(models.map(m=>[m.model,m.defaultReasoningEffort,m.supportedReasoningEfforts.map(e=>e.reasoningEffort)])).toEqual([['newest',null,['high','max']],['usual','high',['low','high']]]);
+ for(const {reasoningEffort:reasoningLevel} of models.flatMap(m=>m.supportedReasoningEfforts)){
+  expect(remoteRpcShape.remoteStart.input.safeParse({...target,reasoningLevel,snapshotId:'22222222-2222-4222-8222-222222222222'}).success).toBe(true);
+ }
+});
 it('continues a remote source without consulting primary history and rejects a different destination',async()=>{
  const h=harness();const original=h.bb.sdk.plugins.callRpc;
  h.bb.sdk.threads.get=async()=>{throw Error('Primary must not be read');};
@@ -224,6 +236,12 @@ describe('a connection that drops',()=>{
   const failure=expect(createRemoteHandlers(always.bb).remotePrepare({threadId:'thr_local'})).rejects.toThrow(/reading an attachment.*safe to try again/);
   await vi.advanceTimersByTimeAsync(2_000);await failure;
   expect(always.store.size).toBe(0);
+ });
+ it('does not make a stored attachment look unsupported when time runs out',async()=>{
+  const row=request(1,'file');(row.data.input as any[]).push({type:'localFile',path:'stored.txt'});
+  const h=harness([row]);h.bb.sdk.projects.attachments.read=async()=>{throw Object.assign(new Error('BB request timed out'),{name:'BbRequestTimeoutError'});};
+  await expect(createRemoteHandlers(h.bb).remotePrepare({threadId:'thr_local'})).rejects.toThrow(/did not answer in time while reading an attachment/);
+  expect(h.store.size).toBe(0);
  });
  it.each([
   ['remoteTargets','handoffTargets',null,[]],
